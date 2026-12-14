@@ -1,0 +1,55 @@
+[package]
+name = "diktat"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "Console-only push-to-talk dictation daemon: one global shortcut per speech-to-text model profile"
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/DrMeosch/diktat"
+keywords = ["speech-to-text", "dictation", "whisper", "parakeet", "x11"]
+categories = ["command-line-utilities", "multimedia::audio"]
+
+[features]
+default = []
+# GPU / threading backends, forwarded to transcribe.cpp (the engine Handy uses).
+vulkan = ["transcribe-cpp/vulkan"]
+cuda = ["transcribe-cpp/cuda"]
+rocm = ["transcribe-cpp/rocm"]
+openmp = ["transcribe-cpp/openmp"]
+
+[dependencies]
+alsa = "0.11"
+anyhow = "1"
+arboard = { version = "3.6", default-features = false }
+clap = { version = "4", features = ["derive"] }
+cpal = "0.18"
+env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
+evdev = "0.13"
+hound = "3.5"
+jiff = { version = "1", default-features = false, features = ["std"] }
+log = "0.4"
+rustix = { version = "1", features = ["net", "process", "pipe"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml_ng = "0.10"
+sha2 = "0.10"
+signal-hook = "0.3"
+transcribe-cpp = { version = "0.6.0", default-features = false }
+ureq = { version = "3", features = ["json"] }
+x11rb = { version = "0.13", features = ["xkb"] }
+
+[build-dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"
+sha2 = "0.10"
+serde_json = "1"
+x11rb = { version = "0.13", features = ["xkb", "xtest"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = true

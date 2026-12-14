@@ -1,0 +1,470 @@
+# diktat
+
+Console-only push-to-talk dictation for Linux. Hold a shortcut, speak, release:
+the text is pasted into the focused window. Speech recognition runs locally;
+the optional LLM clean-up sends the text to the endpoint you configure.
+
+diktat does the core of what [Handy](https://github.com/cjpais/Handy) does,
+without a GUI ([Compared with Handy](#compared-with-handy) lists what it leaves
+out), and adds **profiles**: every global shortcut can use its own
+speech-to-text model, language, LLM post-processing and output method.
+
+```yaml
+profiles:
+  fast:      {shortcut: ctrl+space,       model: parakeet-tdt-0.6b-v3}
+  accurate:  {shortcut: ctrl+shift+space, model: whisper-large-v3-turbo, language: de}
+  english:   {shortcut: ctrl+alt+space,   model: whisper-medium, translate: true}
+```
+
+- Same engine and models as Handy ([transcribe.cpp](https://github.com/handy-computer/transcribe.cpp)):
+  Whisper, Parakeet, Cohere Transcribe, Canary, Moonshine, SenseVoice and the
+  rest of Handy's catalog as GGUF files, plus your own `.gguf` / whisper.cpp
+  `.bin` files.
+  CPU by default; Vulkan, CUDA and ROCm as build features.
+- Global shortcuts registered with the X server: hold-to-talk, toggle, or
+  hold-or-tap, per profile.
+- Silero voice activity detection, start/stop tones, optional LLM clean-up via
+  any OpenAI-compatible API.
+- One YAML file. Runs as a systemd user service or in a terminal, with a debug
+  mode that shows what it hears and does.
+
+## Install on Arch Linux
+
+```sh
+sudo pacman -S --needed base-devel git rust cmake alsa-lib xdotool
+git clone https://github.com/DrMeosch/diktat.git
+cd diktat/packaging/arch
+makepkg -si
+```
+
+`makepkg` builds the package from this checkout, runs the tests and installs
+`/usr/bin/diktat`, the systemd user unit and the license texts. Without packaging:
+`make && sudo make install` (to `/usr/local`), or `cargo install --locked --path .`.
+
+The first build compiles the native speech engine and takes a few minutes.
+
+### GPU builds
+
+Optional:
+
+| Build | Extra packages | Command |
+| --- | --- | --- |
+| Vulkan (AMD, Intel, NVIDIA) | `vulkan-headers vulkan-icd-loader shaderc spirv-headers` | `_features=vulkan makepkg -si` |
+| CUDA (NVIDIA) | `cuda` to build, `nvidia-utils` to run the package checks (both installed by `makepkg -s`) | `_features=cuda makepkg -si` |
+| ROCm (AMD) | `rocm-hip-sdk` | `_features=rocm makepkg -si` |
+
+Vulkan also needs the GPU's Vulkan driver at run time (`vulkan-intel`,
+`vulkan-radeon` or `nvidia-utils`). With `models.backend: auto`, the default,
+diktat uses the first GPU that works and otherwise the CPU; `vulkan`, `cuda` or
+`rocm` use that backend or stop with an error that says what is missing.
+Run `diktat devices` to list the devices the engine sees. To check which one a
+model actually uses, run `diktat transcribe test.wav` and look for the backend
+and device in the model load log.
+
+## Set up
+
+1. **Configuration.**
+
+   ```sh
+   mkdir -p ~/.config/diktat
+   diktat example-config > ~/.config/diktat/config.yml
+   $EDITOR ~/.config/diktat/config.yml
+   diktat check
+   ```
+
+   `diktat check` validates the file and reports missing models and tools,
+   models that cannot use a profile's custom words, the machines profiles send
+   transcripts to, and an API key other users can read.
+   [`config.example.yml`](config.example.yml) documents every option with its
+   default.
+
+2. **Models.** `diktat models list` shows the catalog, `diktat models download`
+   fetches everything your profiles use (also done automatically on first start
+   unless `models.auto_download: false`). Models from Hugging Face that are not
+   in the catalog can be added in the configuration, see
+   [Other models](#other-models).
+
+3. **Try it in the foreground.**
+
+   ```sh
+   diktat devices            # microphones, speakers, GPUs
+   diktat record test.wav    # 5 s microphone test
+   diktat transcribe test.wav
+   diktat run --debug
+   ```
+
+## Run
+
+### In a terminal
+
+```sh
+diktat run                       # normal log
+diktat run --debug               # debug foreground mode
+diktat run --debug --dry-run     # print transcripts instead of typing them
+diktat run --debug --save-audio ~/.cache/diktat/audio   # keep every recording as WAV
+```
+
+Debug mode adds timestamps, shortcut events, recording length and level, what
+VAD kept, model load and transcription times, the recognized text and the LLM
+result. `-v` also shows the speech engine's own output. Because debug mode logs
+what you dictate, a service started with `--debug` writes it to the journal,
+which is kept on disk.
+
+`--save-audio` creates the directory readable by you only (an existing one must
+be yours and writable by no one else) and keeps the recordings until you delete
+them.
+
+### As a systemd user service
+
+```sh
+systemctl --user enable --now diktat
+journalctl --user -u diktat -f
+```
+
+The unit is tied to `graphical-session.target`, which desktop environments
+start for you. With a bare window manager started by `startx`, put this in
+`~/.xinitrc` before the `exec` line instead of enabling the unit:
+
+```sh
+systemctl --user import-environment DISPLAY XAUTHORITY
+systemctl --user start diktat
+```
+
+API keys for post-processing (see `api_key_env` in the configuration) go into
+`~/.config/diktat/env`, one `OPENAI_API_KEY=...` line each; make the file
+private with `chmod 600`. The unit reads it as an `EnvironmentFile`. The unit
+also makes the files diktat creates private (`UMask=0077`) and sets a few
+hardening options; `NoNewPrivileges` keeps an `external_script` from using
+`sudo`, so remove it from the unit if your script needs that.
+
+For a debug session, stop the service first (`systemctl --user stop diktat`);
+only one daemon runs at a time.
+
+## Using it
+
+| Activation | Behaviour |
+| --- | --- |
+| `hold_or_toggle` (default) | Hold and release; or tap, speak, press again |
+| `push_to_talk` | Hold to record, release to stop |
+| `toggle` | Press to start, press again to stop |
+
+A rising tone means recording, a falling tone means it stopped and is being
+transcribed, a low tone means cancelled or failed. A recording without speech
+types nothing. While one recording is transcribed you can already start the
+next; results are delivered in order.
+
+Shortcuts are written as `ctrl+shift+space`, `super+alt+d`, `f13`, `pause`,
+`right_ctrl`, `ctrl+super`, `mouse4`. diktat registers them with the X server,
+so the focused application does not see them; a modifier used alone, such as
+`right_ctrl`, then no longer works as a modifier in applications. A shortcut
+that another program (often the window manager) registered first is reported in
+the log and by `diktat status`. `hotkeys.cancel` sets a shortcut that discards
+the current recording and pending transcriptions.
+
+Shortcuts may share keys. With `right_ctrl` for one profile and
+`right_ctrl+right_alt` for another, pressing right alt while right ctrl
+records hands the recording to the second profile; right alt pressed first
+works the same.
+
+The running daemon can be driven from scripts, window-manager bindings or a
+foot pedal:
+
+```sh
+diktat toggle [profile]    # start, or stop and transcribe
+diktat start [profile]
+diktat stop
+diktat cancel
+diktat status [--json]
+pkill -USR2 -x diktat      # toggle the default profile, like Handy
+```
+
+### Output
+
+`output.method` (globally or per profile): `ctrl_v`, `ctrl_shift_v` (terminals),
+`shift_insert`, `direct` (typed with `xdotool type`), `clipboard`,
+`external_script`, `stdout`, `none`. Paste methods restore the previous
+clipboard text unless `clipboard: keep`. `auto_submit: enter` presses Enter
+afterwards.
+
+Paste methods pass the text through the clipboard, so clipboard history tools
+(Klipper, CopyQ, GPaste, ...) see every dictation; use `direct` for sensitive
+text. A password that a password manager put on the clipboard is not restored
+as ordinary text; the clipboard is emptied after the paste instead.
+
+X11 is the supported display server. Shortcuts and `xdotool` need an X11
+session (under XWayland, shortcuts only fire while an X11 window has focus).
+On Wayland, bind `diktat toggle <profile>` to a key in the compositor, and use
+`clipboard` or point `external_script` at a script that calls `wtype` or
+`ydotool`.
+
+### Long dictations
+
+Parakeet models take audio of any length in one run, but the memory a run
+needs grows with its length. diktat therefore transcribes speech longer
+than about 25 s in chunks of about 20 s, cut at the pauses where voice
+activity detection removed silence, or inside speech after 30 s without a
+pause. Each chunk is decoded with 2 s of the speech before and after it, and a
+word is kept only by the chunk in whose own part its middle lies, so words at
+a cut are neither lost nor repeated. Words are joined as the model spaced
+them. If a chunk comes back without word timestamps, it is decoded again
+without context, and so is every later chunk of that dictation: plain cuts at
+the pauses. Unless that run was cut short, later dictations are cut the same
+way while the model stays loaded. If a chunk decoded with context comes back
+empty, or its words leave a long stretch of its speech without a word (some
+models, such as Parakeet v3, now and then skip speech in one context window),
+that chunk alone is decoded again without context; the chunks after it keep
+theirs.
+
+The same check guards a recording that is transcribed in one run without
+voice activity detection (`vad.enabled: false` or `diktat transcribe
+--no-vad`): if it comes back empty while VAD finds speech in it, or its
+words leave a long stretch of that speech without a word, the speech alone
+is decoded again, as with VAD. That text is used only if it has more words
+than the first run (an empty first run has none), because the first run may
+have heard speech that VAD missed. Words are counted by whitespace, and in
+scripts written without spaces (such as Chinese or Japanese) by character.
+Without word timestamps only an empty run is decoded again.
+
+Chunks are decoded while you speak. Once a chunk is settled, ended by a pause
+(or by 30 s without one) and followed by the 2 s of speech its context needs,
+diktat decodes it in the background. At the stop only the last chunk or two
+are left, so the text of a long dictation arrives seconds after you stop
+instead of minutes. Live here means decoded while you speak, not a preview:
+nothing is shown or typed before the stop, and the text is the same as when
+the whole recording is transcribed after the stop. The model is loaded when
+the recording starts. A recording that has stopped is transcribed before any
+chunk of a later recording. If decoding while recording fails, or another
+profile with a different model, language, translation or custom words takes
+the recording over, the recording is transcribed whole after the stop, as
+with `live: false`. Live decoding needs `vad.enabled`.
+
+```yaml
+models:
+  chunking: {enabled: true, target_secs: 20, max_secs: 30, live: true}
+```
+
+Whisper splits long audio itself; models with a length limit are cut to fit
+it, whatever `models.chunking` says. Neither is decoded while you speak.
+
+### Custom words
+
+Names and terms a model tends to get wrong can be listed in `custom_words`, per
+profile or for all of them in `text.custom_words`:
+
+```yaml
+profiles:
+  fast: {shortcut: ctrl+space, model: parakeet-tdt-0.6b-v3, custom_words: [MikroTik, Hohenheim]}
+```
+
+Models that take a vocabulary get them as one: Whisper, Parakeet (except its
+CTC models), Qwen3-ASR and some others. Other models cannot use them: the
+first time such a profile is used, the log names the profile and the model
+that ignores its custom words, and `diktat check` reports it for models that
+are downloaded.
+
+### LLM post-processing
+
+```yaml
+llm:
+  providers:
+    local: {base_url: http://localhost:11434/v1, model: llama3.2}
+profiles:
+  polished:
+    shortcut: super+alt+space
+    model: parakeet-tdt-0.6b-v3
+    post_process: {provider: local}
+```
+
+Works with any OpenAI-compatible `/chat/completions` endpoint. If the request
+fails or times out, or the reply is far longer than the transcript, the raw
+transcript is used. The reply is typed as one line without control characters;
+`post_process: {multi_line: true}` keeps its line breaks.
+
+A provider with an API key is used only over `https://` or on this machine.
+For plain `http://` to another machine, which sends the key and the
+transcripts unencrypted, set `allow_plain_http: true` on the provider.
+
+### Other models
+
+whisper.cpp `.bin` and GGUF models on Hugging Face that are not in the catalog,
+such as the German fine-tune of Whisper large-v3 turbo, can be defined under
+`models.custom`. Profiles then name them like catalog models, and
+`diktat models download`, `list`, `remove`, `diktat check` and the automatic
+download treat them the same way:
+
+```yaml
+models:
+  custom:
+    whisper-large-v3-turbo-german:
+      repository: cstr/whisper-large-v3-turbo-german-ggml
+      revision: d9431a78952938533dc46e75395a9b0b7237fa69
+      quant: Q5_0
+      files:
+        F16:
+          filename: ggml-model.bin
+          size: 1624555275
+          sha256: 6eb2e025198a6cbac7bdb1e86e278f5de002e583aae7bdfcf5183ef8da16decd
+        Q5_0:
+          filename: ggml-model-q5_0.bin
+          size: 574041195
+          sha256: 15e92e3db0993c52fffa781513eec9253475331c1be808f8fb409285c9d9d030
+profiles:
+  german: {shortcut: ctrl+alt+g, model: whisper-large-v3-turbo-german, language: de}
+```
+
+`repository` (`owner/name`) and `revision` (branch, tag or commit) say where the
+files are downloaded from. `files` maps each quantization to a file in the
+repository's top directory; `quant` picks the one a profile gets without
+`:QUANT` (`whisper-large-v3-turbo-german:F16` names the other). `size` and
+`sha256` are optional; when given, the download is checked against them. The
+Hugging Face page of a file shows both. The files are stored in a directory
+named after the id inside the models directory. An id that is already in the
+catalog is rejected.
+
+## Commands
+
+| Command | Purpose |
+| --- | --- |
+| `diktat run [--debug] [--dry-run] [--save-audio DIR]` | The daemon |
+| `diktat toggle / start / stop / cancel / status` | Control a running daemon |
+| `diktat check` | Validate configuration and environment |
+| `diktat models list [--all] / download [ID...] / remove ID / path` | Model management |
+| `diktat devices` | Audio and compute devices |
+| `diktat transcribe FILE [-p PROFILE]` | Run a WAV file through a profile |
+| `diktat record FILE [--secs N]` | Microphone test |
+| `diktat example-config` | Print the annotated example configuration |
+
+Global options: `-c FILE` (default `~/.config/diktat/config.yml`) and
+`--socket PATH` (default `$XDG_RUNTIME_DIR/diktat.sock`, or
+`~/.local/state/diktat/diktat.sock` when that variable is not set). Only the
+user running the daemon can use its socket.
+
+## Troubleshooting
+
+| Symptom | Check |
+| --- | --- |
+| Shortcut does nothing | `diktat status` says whether the shortcuts are registered; `diktat run --debug` logs `shortcut down`. If another program registered the shortcut first, pick another one. |
+| "DISPLAY is not set" under systemd | `systemctl --user import-environment DISPLAY XAUTHORITY`, then restart the service |
+| Nothing is typed | `xdotool` installed? Try `--dry-run` to see whether text was recognized |
+| "no speech detected" | `diktat record t.wav` and listen; pick `audio.input_device`; lower `vad.threshold` |
+| Old clipboard content is pasted | Raise `output.paste_delay_after_ms` |
+| Text appears twice or keys stick | Set `output.clear_modifiers: false`, or use `output.method: direct` |
+| First dictation after a pause is slow | The model was unloaded: raise `models.unload_after_secs` (0 = never), `models.max_loaded`, or add the profile to `models.preload` |
+
+## Compared with Handy
+
+Kept: the engine and model catalog, model download with checksum, custom model
+files, Silero VAD, the three activation modes and hold threshold, cancel
+shortcut, audio feedback, language selection and translate-to-English, custom
+words, filler-word removal (per language, also of held sounds such as
+"Ummm") and collapse of repeated words, long-recording chunking, model unload
+timeout, paste methods, clipboard handling, auto-submit, trailing space,
+external script, LLM post-processing, SIGUSR2 and command-line control,
+transcribing a WAV file and listing devices from the command line.
+
+Added: profiles (a model, language, post-processing prompt and output method
+per shortcut), several models kept loaded at once, queued transcriptions, long
+dictations decoded while you speak, YAML configuration, systemd unit, `check`
+and `record`.
+
+Not included:
+
+- GUI, tray, overlay and updater.
+- Transcript history, and copying or re-pasting the last transcript.
+- Desktop notifications for errors (diktat plays the error tone and logs the
+  cause), and a warning that the microphone sends only silence (diktat
+  reports such a recording as no speech).
+- A live preview of the text while you speak, and streaming models (diktat
+  decodes long dictations in chunks while you speak, but types the text after
+  the stop).
+- Handy's separate language-detection model (the models' own detection is
+  used), restricting detection to the languages you speak, and detecting the
+  language from the text to pick the filler words.
+- Chinese script conversion (Simplified or Traditional).
+- Fuzzy correction of custom words for models that take no vocabulary (diktat
+  passes them as vocabulary or prompt; a model that takes neither ignores
+  them, with a warning).
+- Dropping a transcript that only reads back the custom words or holds only
+  punctuation.
+- A transcription hook that rewrites the text before it is pasted
+  (`external_script` replaces the paste instead).
+- Muting the system audio output while recording.
+- Keeping the microphone open between recordings (diktat opens it at every
+  start; `vad.padding_ms` keeps audio before the speech, like Handy's VAD
+  pre-roll).
+- Falling back to the default microphone when the configured one is missing,
+  and recording one input channel (diktat averages them).
+- Running the engine in a separate process, so a native crash costs one
+  dictation and a GPU error falls back to the CPU (diktat runs it in-process;
+  a crash stops the daemon until the systemd unit restarts it).
+- Choosing the GPU device (`models.backend` picks only the backend).
+- Transcribing files in formats other than WAV.
+- The Anthropic Messages API and structured (JSON schema) output for LLM
+  post-processing.
+- Typing with `wtype`, `dotool` or `ydotool`, with a fallback to the next tool
+  when one fails (on Wayland, `external_script` can call them).
+- The experimental Earshot VAD, and a log level setting (diktat logs at info,
+  or at debug with `--debug`).
+
+diktat receives only its own shortcuts from the X server (and, while one is
+held, the keys pressed with it). Keys are matched in memory and never logged
+or stored; only shortcut matches appear in the debug log.
+
+## Development
+
+```sh
+cargo test                     # unit and integration tests
+make lint                      # rustfmt + clippy
+DIKTAT_TEST_MODEL=/path/to/model.gguf cargo test --test engine   # with real speech-to-text
+scripts/e2e.sh                 # the release binary end to end, see below
+scripts/vulkan-e2e.sh          # a `--features vulkan` release binary: Vulkan against CPU
+```
+
+`tests/x11.rs` presses the shortcuts on a private Xvfb server; it is skipped
+when `Xvfb` is not installed, unless `DIKTAT_TEST_X11=required` (as in CI). The
+other tests need no microphone, keyboard, X server or network. Voice activity
+detection is tested against a real recording with the bundled Silero model;
+the speech-to-text tests run when `DIKTAT_TEST_MODEL` points to a model file.
+
+`scripts/e2e.sh` runs a built binary the way a user does, on a machine without
+a sound card: it downloads two small models, plays the test recording into a
+PulseAudio null sink that serves as the microphone, drives the daemon through
+the control socket and `SIGUSR2`, and checks the text an external script
+receives. It needs `pulseaudio`, `pactl`, `paplay`, `python3`, the ALSA
+PulseAudio plugin and network access; everything it writes stays in a temporary
+directory.
+
+[`scripts/vulkan-e2e.sh`](scripts/vulkan-e2e.sh) downloads the models and
+compares Vulkan transcription with a CPU reference. To run it without a GPU,
+install Mesa's lavapipe (`mesa-vulkan-drivers` on Ubuntu, `vulkan-swrast` on
+Arch) and run `GGML_VK_VISIBLE_DEVICES=0 scripts/vulkan-e2e.sh`. See the
+script for the driver fallback checks and known lavapipe precision limits.
+
+Pull requests and pushes to main are checked by
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) on GitHub Actions: rustfmt,
+Clippy and tests for CPU and Vulkan, Vulkan inference on lavapipe,
+`scripts/e2e.sh` and the speech-to-text tests with real models, and
+`cargo audit`. The CUDA job runs Clippy, builds all targets and checks that
+the binary links to the CUDA runtime and cuBLAS without executing it. CI has
+no physical GPU and does not cover ROCm.
+
+| Module | Role |
+| --- | --- |
+| `config` | YAML schema, defaults, validation |
+| `hotkey`, `xgrab` | Shortcut parsing and matching, X11 registration |
+| `coordinator` | Activation state machine |
+| `audio`, `speech` | Capture, tones, resampling, VAD segment handling |
+| `engine`, `catalog` | transcribe.cpp, model cache, catalog and downloads |
+| `text`, `llm`, `output` | Clean-up, post-processing, delivery |
+| `pipeline`, `daemon`, `control` | Job flow, main loop, control socket |
+
+## Contributing
+
+Issues and pull requests are welcome at
+https://github.com/DrMeosch/diktat. Please report security problems
+privately, as described in [SECURITY.md](SECURITY.md).
+
+## License
+
+MIT. Third-party components and model licenses: [THIRD-PARTY.md](THIRD-PARTY.md),
+full texts in [`LICENSES/`](LICENSES).

@@ -1,0 +1,497 @@
+//! The daemon process: startup, control socket, single-instance guard and
+//! clean shutdown. No microphone, keyboard or X server is assumed, so the
+//! recording itself may or may not start; everything around it is checked.
+
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+struct Daemon {
+    child: Child,
+    socket: PathBuf,
+    config: PathBuf,
+    _dir: tempfile::TempDir,
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn bin() -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_diktat"));
+    c.env_remove("XDG_RUNTIME_DIR");
+    c
+}
+
+/// A speech model of the shipped catalog. The tests need a real one, but not
+/// any particular one, so nothing here names a model.
+struct CatalogModel {
+    id: String,
+    /// How diktat shows it: the id with its default quantization.
+    label: String,
+    repository: String,
+}
+
+fn catalog_model() -> CatalogModel {
+    let catalog = diktat::catalog::Catalog::embedded();
+    let model = catalog.asr_models(true)[0];
+    CatalogModel {
+        id: model.id.clone(),
+        label: format!("{}:{}", model.id, model.quant),
+        repository: model.repository.clone(),
+    }
+}
+
+fn start(extra_config: &str) -> Daemon {
+    start_with_models("  auto_download: false\n", extra_config)
+}
+
+fn start_with_models(models_config: &str, extra_config: &str) -> Daemon {
+    start_in(tempfile::tempdir().unwrap(), models_config, extra_config)
+}
+
+/// Start a daemon whose files (configuration, socket, models) live in `dir`.
+fn start_in(dir: tempfile::TempDir, models_config: &str, extra_config: &str) -> Daemon {
+    let socket = dir.path().join("diktat.sock");
+    let config = dir.path().join("config.yml");
+    std::fs::write(
+        &config,
+        format!(
+            "default_profile: beta\nmodels:\n  dir: {dir}\n{models_config}audio:\n  feedback:\n    enabled: false\n{extra_config}profiles:\n  alpha:\n    model: {dir}/alpha.gguf\n  beta:\n    model: {model}\n",
+            dir = dir.path().display(),
+            model = catalog_model().id
+        ),
+    )
+    .unwrap();
+    let child = bin()
+        .args([
+            "-c",
+            config.to_str().unwrap(),
+            "--socket",
+            socket.to_str().unwrap(),
+        ])
+        .args(["run", "--debug", "--dry-run"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start daemon");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !socket.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "daemon did not create its socket"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Daemon {
+        child,
+        socket,
+        config,
+        _dir: dir,
+    }
+}
+
+fn ctl(socket: &Path, args: &[&str]) -> Output {
+    bin()
+        .args(["--socket", socket.to_str().unwrap()])
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// Run a daemon that must refuse to start. One that starts anyway is killed,
+/// so the test fails instead of waiting forever.
+fn refused(command: &mut Command) -> Output {
+    let mut child = command
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start daemon");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let output = child.wait_with_output().unwrap();
+            panic!("the daemon kept running:\n{}", text(&output.stderr));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    child.wait_with_output().unwrap()
+}
+
+fn status(socket: &Path) -> serde_json::Value {
+    let o = ctl(socket, &["status", "--json"]);
+    assert!(o.status.success(), "{}", text(&o.stderr));
+    serde_json::from_slice(&o.stdout).expect("status is JSON")
+}
+
+#[test]
+fn status_reports_profiles_and_models() {
+    let d = start("");
+    let s = status(&d.socket);
+    assert_eq!(s["state"], "idle");
+    assert_eq!(s["pending_jobs"], 0);
+    let profiles = s["profiles"].as_array().unwrap();
+    assert_eq!(profiles.len(), 2);
+    assert_eq!(profiles[0]["name"], "alpha");
+    assert_eq!(profiles[0]["model_present"], false);
+    assert_eq!(profiles[1]["name"], "beta");
+    assert_eq!(profiles[1]["model"], catalog_model().label);
+    assert!(profiles[1]["shortcut"].is_null());
+
+    let o = ctl(&d.socket, &["status"]);
+    let human = text(&o.stdout);
+    assert!(
+        human.contains("state:      idle") && human.contains("(not downloaded)"),
+        "{human}"
+    );
+}
+
+#[test]
+fn control_commands_are_answered() {
+    let d = start("");
+    let o = ctl(&d.socket, &["toggle", "nope"]);
+    assert!(!o.status.success());
+    assert!(
+        text(&o.stderr).contains("unknown profile `nope`"),
+        "{}",
+        text(&o.stderr)
+    );
+    assert!(text(&o.stderr).contains("alpha, beta"));
+
+    // Without a microphone the recording cannot start and the daemon stays
+    // idle; with one it records. Either way it answers and stays usable.
+    let o = ctl(&d.socket, &["toggle"]);
+    assert!(o.status.success(), "{}", text(&o.stderr));
+    let answer = text(&o.stdout);
+    assert!(
+        answer.contains("idle") || answer.contains("recording (beta)"),
+        "{answer}"
+    );
+
+    let o = ctl(&d.socket, &["cancel"]);
+    assert!(o.status.success());
+    assert_eq!(text(&o.stdout).trim(), "cancelled");
+    let o = ctl(&d.socket, &["stop"]);
+    assert!(o.status.success());
+    assert_eq!(status(&d.socket)["state"], "idle");
+}
+
+#[test]
+fn second_instance_is_refused() {
+    let d = start("");
+    let o = refused(bin().args([
+        "-c",
+        d.config.to_str().unwrap(),
+        "--socket",
+        d.socket.to_str().unwrap(),
+        "run",
+    ]));
+    assert!(!o.status.success());
+    assert!(
+        text(&o.stderr).contains("already running"),
+        "{}",
+        text(&o.stderr)
+    );
+    // The first daemon is unaffected.
+    assert_eq!(status(&d.socket)["state"], "idle");
+}
+
+fn shuts_down_cleanly_on(signal: &str) {
+    let mut d = start("");
+    let pid = d.child.id().to_string();
+    assert!(Command::new("kill")
+        .args([signal, &pid])
+        .status()
+        .unwrap()
+        .success());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let exit = loop {
+        if let Some(status) = d.child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "daemon ignored the signal");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(exit.success(), "exit status {exit:?}");
+    assert!(!d.socket.exists(), "socket must be removed on shutdown");
+
+    let mut log = String::new();
+    use std::io::Read;
+    d.child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut log)
+        .unwrap();
+    assert!(log.contains("profile alpha"), "{log}");
+    assert!(log.contains("ready"), "{log}");
+    assert!(log.contains("shutting down"), "{log}");
+}
+
+#[test]
+fn sigterm_shuts_down_cleanly() {
+    shuts_down_cleanly_on("-TERM");
+}
+
+#[test]
+fn sigint_shuts_down_cleanly() {
+    shuts_down_cleanly_on("-INT");
+}
+
+#[test]
+fn stale_socket_of_a_crashed_daemon_is_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("diktat.sock");
+    // What a killed daemon leaves behind: a socket nobody listens on.
+    drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+    assert!(socket.exists());
+    let d = start_in(dir, "  auto_download: false\n", "");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !ctl(&d.socket, &["status"]).status.success() {
+        assert!(
+            Instant::now() < deadline,
+            "daemon did not take over the socket"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn stop_and_read_log(mut d: Daemon) -> String {
+    use std::io::Read;
+    let pid = d.child.id().to_string();
+    assert!(Command::new("kill")
+        .args(["-TERM", &pid])
+        .status()
+        .unwrap()
+        .success());
+    let mut log = String::new();
+    d.child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut log)
+        .unwrap();
+    log
+}
+
+#[test]
+fn failed_model_download_does_not_block_the_daemon() {
+    // Nothing listens on port 9, so the automatic download fails at once.
+    let d = start_with_models(
+        "  auto_download: true\n  hf_endpoint: http://127.0.0.1:9\n",
+        "",
+    );
+    assert_eq!(status(&d.socket)["state"], "idle");
+    let o = ctl(&d.socket, &["cancel"]);
+    assert!(o.status.success());
+    std::thread::sleep(Duration::from_millis(300));
+    let log = stop_and_read_log(d);
+    let model = catalog_model();
+    let started = format!("downloading {}", model.label);
+    assert!(log.contains(&started), "{log}");
+    let url = format!("http://127.0.0.1:9/{}/resolve/", model.repository);
+    assert!(log.contains(&format!("download of {url}")), "{log}");
+    // The path-only model cannot be downloaded and is reported as missing.
+    assert!(
+        log.contains("alpha.gguf") && log.contains("is missing"),
+        "{log}"
+    );
+}
+
+#[test]
+fn sigusr2_toggles_the_default_profile() {
+    let d = start("");
+    let pid = d.child.id().to_string();
+    assert!(Command::new("kill")
+        .args(["-USR2", &pid])
+        .status()
+        .unwrap()
+        .success());
+    std::thread::sleep(Duration::from_millis(300));
+    // Still alive and answering (SIGUSR2 must not terminate the process).
+    let s = status(&d.socket);
+    assert!(
+        s["state"] == "idle" || s["recording_profile"] == "beta",
+        "{s}"
+    );
+}
+
+#[test]
+fn startup_fails_on_invalid_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.yml");
+    std::fs::write(
+        &config,
+        "profiles:\n  a:\n    model: whisper-small\n    shortcut: ctrl+ctrl\n",
+    )
+    .unwrap();
+    let o = refused(
+        bin()
+            .args(["-c", config.to_str().unwrap(), "--socket"])
+            .arg(dir.path().join("s.sock"))
+            .arg("run"),
+    );
+    assert!(!o.status.success());
+    assert!(
+        text(&o.stderr).contains("used twice"),
+        "{}",
+        text(&o.stderr)
+    );
+}
+
+#[test]
+fn socket_path_that_is_a_regular_file_is_left_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.yml");
+    std::fs::write(
+        &config,
+        format!(
+            "models:\n  dir: {dir}\n  auto_download: false\nprofiles:\n  a:\n    model: {dir}/a.gguf\n",
+            dir = dir.path().display()
+        ),
+    )
+    .unwrap();
+    // A mistyped --socket must not cost the user the file it points at.
+    let notes = dir.path().join("notes.txt");
+    std::fs::write(&notes, "keep me").unwrap();
+    let o = refused(
+        bin()
+            .args(["-c", config.to_str().unwrap(), "--socket"])
+            .arg(&notes)
+            .arg("run"),
+    );
+    assert!(!o.status.success());
+    assert!(
+        text(&o.stderr).contains("not a socket"),
+        "{}",
+        text(&o.stderr)
+    );
+    assert_eq!(std::fs::read_to_string(&notes).unwrap(), "keep me");
+}
+
+#[test]
+fn failed_startup_leaves_no_socket_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.yml");
+    // The models directory cannot be created below a regular file, so the
+    // daemon gives up after it has bound its socket.
+    let blocker = dir.path().join("blocker");
+    std::fs::write(&blocker, "").unwrap();
+    std::fs::write(
+        &config,
+        format!(
+            "models:\n  dir: {blocker}/models\n  auto_download: false\nprofiles:\n  a:\n    model: {blocker}/a.gguf\n",
+            blocker = blocker.display()
+        ),
+    )
+    .unwrap();
+    let socket = dir.path().join("diktat.sock");
+    let o = refused(
+        bin()
+            .args(["-c", config.to_str().unwrap(), "--socket"])
+            .arg(&socket)
+            .arg("run"),
+    );
+    assert!(!o.status.success());
+    assert!(
+        text(&o.stderr).contains("cannot create"),
+        "{}",
+        text(&o.stderr)
+    );
+    assert!(!socket.exists(), "a failed start must leave no socket");
+}
+
+#[test]
+fn saved_recordings_are_private_whatever_the_umask() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.yml");
+    // An empty model file: the recording is saved before the model is loaded.
+    let model = dir.path().join("a.gguf");
+    std::fs::write(&model, "").unwrap();
+    std::fs::write(
+        &config,
+        format!(
+            "models:\n  dir: {dir}\n  auto_download: false\naudio:\n  input_device: Discard all samples\n  extra_recording_ms: 0\n  feedback:\n    enabled: false\nvad:\n  enabled: false\nprofiles:\n  a:\n    model: {model}\n",
+            dir = dir.path().display(),
+            model = model.display()
+        ),
+    )
+    .unwrap();
+    let socket = dir.path().join("diktat.sock");
+    let audio = dir.path().join("cache/audio");
+    let mut child = Command::new("sh")
+        .args(["-c", "umask 000 && exec \"$0\" \"$@\""])
+        .arg(env!("CARGO_BIN_EXE_diktat"))
+        .args(["-c", config.to_str().unwrap(), "--socket"])
+        .arg(&socket)
+        .args(["run", "--debug", "--dry-run", "--save-audio"])
+        .arg(&audio)
+        .env_remove("XDG_RUNTIME_DIR")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start daemon");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !socket.exists() {
+        assert!(Instant::now() < deadline, "daemon did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&dir.path().join("cache")), 0o700);
+    assert_eq!(mode(&audio), 0o700);
+
+    // ALSA's null device records silence; without ALSA nothing is recorded.
+    ctl(&socket, &["start"]);
+    std::thread::sleep(Duration::from_millis(300));
+    let recorded = status(&socket)["state"] == "recording";
+    ctl(&socket, &["stop"]);
+    if recorded {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let saved = loop {
+            let files: Vec<PathBuf> = std::fs::read_dir(&audio)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .collect();
+            if let [file] = files.as_slice() {
+                break file.clone();
+            }
+            assert!(Instant::now() < deadline, "no recording saved");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(mode(&saved), 0o600, "{}", saved.display());
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[test]
+fn recordings_are_not_kept_in_a_directory_others_can_write_to() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = start("");
+    let shared = d.config.with_file_name("shared");
+    std::fs::create_dir(&shared).unwrap();
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let other = d.config.with_file_name("other.sock");
+    let o = refused(
+        bin()
+            .args(["-c", d.config.to_str().unwrap(), "--socket"])
+            .arg(&other)
+            .args(["run", "--save-audio"])
+            .arg(&shared),
+    );
+    assert!(!o.status.success());
+    let err = text(&o.stderr);
+    assert!(
+        err.contains("--save-audio") && err.contains("other users can write"),
+        "{err}"
+    );
+}

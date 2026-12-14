@@ -1,0 +1,303 @@
+# CI on GitHub Actions, on GitHub's standard Linux runners (no GPU, nothing self-hosted). Parallel jobs:
+#   check       rustfmt, clippy with warnings as errors, a debug build and the whole test suite of the CPU build (no
+#               GPU feature). The shortcut tests run against Xvfb.
+#   audit       Cargo.lock against the RustSec advisory database (cargo audit, pinned by CARGO_AUDIT_VERSION).
+#   vulkan      clippy, a debug build and the whole test suite of the `vulkan` build (Intel, AMD and NVIDIA GPUs). The
+#               runner has no GPU, so the tests check that a configured Vulkan backend is reported as missing.
+#   vulkan_e2e  a release build with `vulkan`, then speech-to-text on Mesa's software Vulkan driver (lavapipe) compared
+#               with the CPU (scripts/vulkan-e2e.sh), and the test suite with that Vulkan device.
+#   e2e         the release binary with real models and a simulated microphone (scripts/e2e.sh), then the
+#               speech-to-text tests with each downloaded model. Logs, recordings and transcripts are kept as the
+#               `e2e` artifact.
+#   cuda        clippy and a build of every target of the `cuda` build (NVIDIA GPUs) inside NVIDIA's CUDA devel image,
+#               compile only: nothing CUDA can run without an NVIDIA GPU. The kernels are compiled for one GPU
+#               architecture (CUDA_ARCHITECTURES) to keep the job short.
+# ROCm (the `rocm` feature) is not built here, and no job has a GPU.
+# The jobs run only in DrMeosch/diktat (the `if` of each job), not in forks or copies of the repository.
+# The toolchain is pinned (RUSTUP_TOOLCHAIN) so that a new clippy release cannot fail an unrelated pull request; raise
+# it on purpose. Actions are pinned by commit, the CUDA image by digest, and scripts/ci-cuda.sh installs Rust with a
+# rustup-init of fixed version and checksum. Cargo's registry and the build directory are cached per job, toolchain
+# and Cargo.lock. No job uses a secret; the token can only read the repository. Model downloads come from Hugging Face.
+# A newer push to a pull request cancels its running workflow.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # read by the rustup proxies (cargo, rustc, rustfmt, clippy)
+  RUSTUP_TOOLCHAIN: "1.100.0"
+  # incremental data only helps repeated local builds and would bloat the cache
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: fmt, clippy, build, test
+    if: github.repository == 'DrMeosch/diktat'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the ALSA headers and Xvfb
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends libasound2-dev xvfb
+      - name: Install the Rust toolchain
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt,clippy --no-self-update
+          rustc --version
+          cargo --version
+          cmake --version | sed -n 1p
+          nproc
+      - name: Cache cargo registry and build directory
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: cargo-check-${{ runner.os }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-check-${{ runner.os }}-${{ env.RUSTUP_TOOLCHAIN }}-
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo build --locked
+      - run: cargo test --locked
+        env:
+          DIKTAT_TEST_BUILD: cpu
+          DIKTAT_TEST_X11: required
+
+  audit:
+    name: cargo audit
+    if: github.repository == 'DrMeosch/diktat'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_AUDIT_VERSION: "0.23.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the Rust toolchain
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          cargo --version
+      - name: Cache cargo-audit
+        id: cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/cargo-audit
+          key: cargo-audit-${{ runner.os }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ env.CARGO_AUDIT_VERSION }}
+      - name: Install cargo-audit
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: cargo install cargo-audit --locked --version "$CARGO_AUDIT_VERSION"
+      - run: cargo audit --version
+      - run: cargo audit
+
+  vulkan:
+    name: Vulkan build - clippy, build, test
+    if: github.repository == 'DrMeosch/diktat'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the ALSA and Vulkan headers, the shader compiler and Xvfb
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            libasound2-dev libvulkan-dev glslc spirv-headers xvfb
+      - name: Install the Rust toolchain
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy --no-self-update
+          rustc --version
+          cargo --version
+          cmake --version | sed -n 1p
+          glslc --version | sed -n 1p
+          nproc
+      - name: Cache cargo registry and build directory
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: cargo-vulkan-${{ runner.os }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-vulkan-${{ runner.os }}-${{ env.RUSTUP_TOOLCHAIN }}-
+      - run: cargo clippy --all-targets --locked --features vulkan -- -D warnings
+      - run: cargo build --locked --features vulkan
+      - run: cargo test --locked --features vulkan
+        env:
+          DIKTAT_TEST_BUILD: vulkan
+          DIKTAT_TEST_X11: required
+
+  vulkan_e2e:
+    name: Vulkan backend on a software GPU (lavapipe)
+    if: github.repository == 'DrMeosch/diktat'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      # lavapipe is a Vulkan device of the CPU type, which the speech engine only uses when it is named.
+      GGML_VK_VISIBLE_DEVICES: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the ALSA and Vulkan headers, the shader compiler and lavapipe
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            libasound2-dev libvulkan-dev glslc spirv-headers mesa-vulkan-drivers vulkan-tools
+      - name: Install the Rust toolchain; list the Vulkan devices
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          rustc --version
+          cargo --version
+          cmake --version | sed -n 1p
+          nproc
+          vulkaninfo --summary
+      - name: Cache cargo registry and build directory
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: cargo-vulkan-release-${{ runner.os }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-vulkan-release-${{ runner.os }}-${{ env.RUSTUP_TOOLCHAIN }}-
+      - run: cargo build --release --locked --features vulkan
+      - name: Speech-to-text on lavapipe (scripts/vulkan-e2e.sh)
+        run: scripts/vulkan-e2e.sh target/release/diktat
+      - name: cargo test --release --features vulkan, with a Vulkan device
+        run: cargo test --release --locked --features vulkan
+        env:
+          DIKTAT_TEST_BUILD: vulkan
+
+  e2e:
+    name: Daemon with real models and a simulated microphone
+    if: github.repository == 'DrMeosch/diktat'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Keep the run's files outside the checkout
+        run: echo "DIKTAT_E2E_DIR=$RUNNER_TEMP/e2e-run" >> "$GITHUB_ENV"
+      - name: Install the ALSA headers and PulseAudio
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            libasound2-dev libasound2-plugins pulseaudio pulseaudio-utils
+      - name: Install the Rust toolchain
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          rustc --version
+          cargo --version
+          cmake --version | sed -n 1p
+          nproc
+      - name: Cache cargo registry and build directory
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: cargo-release-${{ runner.os }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-release-${{ runner.os }}-${{ env.RUSTUP_TOOLCHAIN }}-
+      - run: cargo build --release --locked
+      - name: End-to-end run (scripts/e2e.sh)
+        run: scripts/e2e.sh target/release/diktat
+      # The same tests as `cargo test --test engine`, now with speech-to-text, once per downloaded model.
+      - name: Speech-to-text tests with the downloaded models
+        run: |
+          find "$DIKTAT_E2E_DIR/home/.local/share/diktat/models" -name '*.gguf' ! -name 'silero-vad*' | sort |
+            while read -r model; do
+              echo "=== DIKTAT_TEST_MODEL=$model"
+              DIKTAT_TEST_MODEL=$model cargo test --release --locked --test engine -- --nocapture
+            done
+      # Not the models and not PulseAudio's sockets: only what documents the run.
+      - name: Collect logs, recordings and transcripts
+        if: always()
+        run: |
+          mkdir -p "$RUNNER_TEMP/e2e"
+          find "$DIKTAT_E2E_DIR" -maxdepth 1 -type f -exec cp {} "$RUNNER_TEMP/e2e/" \;
+          cp -r "$DIKTAT_E2E_DIR/audio" "$RUNNER_TEMP/e2e/" 2>/dev/null || true
+          cp "$DIKTAT_E2E_DIR/home/.config/diktat/config.yml" "$RUNNER_TEMP/e2e/" 2>/dev/null || true
+      - name: Keep logs, recordings and transcripts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e
+          path: ${{ runner.temp }}/e2e
+          retention-days: 14
+
+  cuda:
+    name: CUDA build (compile only) - clippy, build
+    if: github.repository == 'DrMeosch/diktat'
+    runs-on: ubuntu-24.04
+    # clippy and the build each compile the CUDA kernels once (clippy's build directory is its own); a few minutes
+    # with the cache.
+    timeout-minutes: 150
+    env:
+      CUDA_IMAGE: nvidia/cuda:13.5.0-devel-ubuntu24.04@sha256:d3fa71793540a2b76ab227ee00016e754da2758b7a51b49bc8a72543af5a8bc2
+      # One GPU generation (Ampere, RTX 30xx) instead of ggml's list of eight.
+      CUDA_ARCHITECTURES: 86-real
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Place the cargo cache outside the checkout
+        run: echo "CARGO_CACHE=$RUNNER_TEMP/cargo-cuda" >> "$GITHUB_ENV"
+      # The CUDA devel image and the build directory need more disk than the runner has free; drop SDKs this job
+      # does not use.
+      - name: Free disk space
+        run: |
+          df -h / | tail -n 1
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h / | tail -n 1
+      - name: Cache cargo registry and build directory
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.CARGO_CACHE }}
+          key: cargo-cuda-${{ runner.os }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ env.CUDA_IMAGE }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-cuda-${{ runner.os }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ env.CUDA_IMAGE }}-
+      - name: Pull the CUDA devel image
+        run: docker pull -q "$CUDA_IMAGE"
+      # Root in the container installs the build tools; scripts/ci-cuda.sh hands the cache directory back to the
+      # runner's user.
+      - name: clippy and build with --features cuda (in the CUDA image)
+        run: |
+          mkdir -p "$CARGO_CACHE"
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/src:ro" -v "$CARGO_CACHE:/cargo" -w /src \
+            -e RUSTUP_TOOLCHAIN -e CARGO_INCREMENTAL -e CARGO_TERM_COLOR -e GITHUB_ACTIONS \
+            -e CARGO_HOME=/cargo/home -e CARGO_TARGET_DIR=/cargo/target \
+            -e TRANSCRIBE_CMAKE_ARGS="-DCMAKE_CUDA_ARCHITECTURES=$CUDA_ARCHITECTURES" \
+            -e OWNER="$(id -u):$(id -g)" \
+            "$CUDA_IMAGE" scripts/ci-cuda.sh
+          df -h / | tail -n 1
+      - name: Verify CUDA runtime and cuBLAS linkage
+        run: |
+          needed=$(LC_ALL=C objdump -p "$CARGO_CACHE/target/debug/diktat" | awk '$1 == "NEEDED" {print $2}')
+          for lib in libcudart.so.13 libcublas.so.13; do
+            grep -Fxq "$lib" <<< "$needed" || { echo "diktat is not linked against $lib" >&2; exit 1; }
+          done

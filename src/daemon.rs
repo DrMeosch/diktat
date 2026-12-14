@@ -1,0 +1,2086 @@
+//! The long-running process: wires shortcuts, signals and the control socket
+//! into the coordinator, records audio, and hands recordings to a worker
+//! thread that owns the models.
+
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, Context, Result};
+
+use crate::audio::{self, Cue, Microphone, Recorder, MODEL_RATE};
+use crate::catalog::{self, DownloadSource, ModelRef, ResolvedModel};
+use crate::config::{self, FeedbackConfig, Profile, Resolved};
+use crate::control::{self, ControlMessage, ProfileStatus, Request, Response, Status};
+use crate::coordinator::{Action, Coordinator, Input, ProfileRule};
+use crate::engine::{self, Engine, EngineOptions};
+use crate::hotkey::{HotkeyEvent, Shortcut};
+use crate::live::{self, LiveRecording};
+use crate::llm::HttpLlm;
+use crate::output::{DesktopSink, StdoutSink};
+use crate::pipeline::{
+    CancelFlag, Cancelled, Job, Outcome, Pipeline, PipelineSettings, PostProcessor, SaveAudio,
+    SpeechDetector, TextSink, Transcriber,
+};
+use crate::xgrab::{self, ShortcutMessage};
+
+#[derive(Debug, Clone)]
+pub struct RunOptions {
+    pub socket: PathBuf,
+    /// Print transcripts to stdout instead of typing them.
+    pub dry_run: bool,
+    /// Keep every recording as a WAV file.
+    pub save_audio: Option<SaveAudio>,
+}
+
+/// Resolve every profile's model reference against the catalog.
+pub fn resolve_models(resolved: &Resolved) -> Result<Vec<ResolvedModel>> {
+    resolved
+        .profiles
+        .iter()
+        .map(|p| {
+            resolved
+                .catalog
+                .resolve(
+                    &ModelRef::parse(&p.model),
+                    &resolved.models_dir,
+                    &resolved.config.models.hf_endpoint,
+                )
+                .with_context(|| format!("profile `{}`", p.name))
+        })
+        .collect()
+}
+
+pub fn engine_options(resolved: &Resolved) -> Result<EngineOptions> {
+    Ok(EngineOptions {
+        backend: resolved.config.models.backend,
+        threads: resolved.config.models.threads,
+        max_loaded: resolved.config.models.max_loaded,
+        vad_model: catalog::ensure_vad_model(&resolved.models_dir)?,
+        vad: resolved.config.vad.clone(),
+        chunking: resolved.config.models.chunking.clone(),
+    })
+}
+
+/// Serializes downloads inside this process, so the startup fetch and a
+/// dictation that needs the same model never write the same file twice.
+static DOWNLOAD_LOCK: Mutex<()> = Mutex::new(());
+
+/// Download a model with progress written to the log. Returns immediately
+/// when the file is already there (possibly fetched while waiting for the lock).
+pub fn fetch_model(label: &str, source: &DownloadSource, dest: &Path) -> Result<()> {
+    let _guard = DOWNLOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if dest.is_file() {
+        return Ok(());
+    }
+    log::info!(
+        "downloading {label} ({}) to {}",
+        catalog::download_size(source.size),
+        dest.display()
+    );
+    let mut last_decile = u64::MAX;
+    catalog::download(source, dest, &mut |done, total| {
+        if let Some(percent) = catalog::percent(done, total) {
+            if percent / 10 != last_decile {
+                last_decile = percent / 10;
+                log::info!(
+                    "  {label}: {percent}% ({} of {})",
+                    catalog::human_size(done),
+                    catalog::human_size(total)
+                );
+            }
+        }
+    })?;
+    log::info!("downloaded {label}");
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Worker thread
+// ---------------------------------------------------------------------------
+
+enum WorkerMessage {
+    /// A stopped recording to transcribe. Its id is the id of the recording.
+    Job(Job),
+    Preload(PathBuf),
+    /// A recording started: load its model, and decode the recording while
+    /// it goes on if `live`.
+    Started {
+        recording: u64,
+        profile: Arc<Profile>,
+        model: PathBuf,
+        live: bool,
+        /// [`CancelFlag::current`] when the recording started.
+        generation: u64,
+    },
+    /// New audio of a live recording, 16 kHz mono.
+    Audio {
+        recording: u64,
+        samples: Vec<f32>,
+    },
+    /// The recording went to a profile that transcribes it differently:
+    /// what was decoded while recording is of no use, so it is transcribed
+    /// whole after the stop.
+    Whole {
+        recording: u64,
+    },
+    /// The recording was thrown away.
+    Discarded {
+        recording: u64,
+    },
+}
+
+struct JobReport {
+    id: u64,
+    profile: String,
+    result: Result<Outcome>,
+}
+
+/// What the worker needs from an engine besides transcribing.
+trait Models {
+    fn preload(&mut self, path: &Path) -> Result<()>;
+    fn unload_idle(&mut self, ttl: Duration);
+}
+
+impl Models for Engine {
+    fn preload(&mut self, path: &Path) -> Result<()> {
+        Engine::preload(self, path)
+    }
+
+    fn unload_idle(&mut self, ttl: Duration) {
+        Engine::unload_idle(self, ttl)
+    }
+}
+
+enum Work {
+    Report(JobReport),
+    Done,
+    Idle,
+}
+
+/// Work the worker does in the order it was asked for.
+enum Task {
+    Job(Job),
+    Preload(PathBuf),
+    /// Load the model of a recording that started and prepare decoding it
+    /// while it goes on.
+    Start(u64),
+}
+
+/// A recording the worker knows of, from its start until its job is done or
+/// it is thrown away.
+enum Recording {
+    /// Waiting for its [`Task::Start`]; keeps the audio that arrives meanwhile.
+    Starting {
+        profile: Arc<Profile>,
+        model: PathBuf,
+        live: bool,
+        generation: u64,
+        audio: Vec<f32>,
+    },
+    /// Decoded while it goes on.
+    Live {
+        live: Box<LiveRecording>,
+        generation: u64,
+    },
+    /// Transcribed whole after the stop.
+    Whole,
+}
+
+struct Worker<E, P, S> {
+    pipeline: Pipeline<E, P, S>,
+    downloads: HashMap<PathBuf, (String, DownloadSource)>,
+    auto_download: bool,
+    unload_after: Duration,
+    tasks: VecDeque<Task>,
+    recordings: HashMap<u64, Recording>,
+}
+
+impl<E, P, S> Worker<E, P, S>
+where
+    E: Transcriber + SpeechDetector + Models,
+    P: PostProcessor,
+    S: TextSink,
+{
+    fn new(
+        pipeline: Pipeline<E, P, S>,
+        downloads: HashMap<PathBuf, (String, DownloadSource)>,
+        auto_download: bool,
+        unload_after: Duration,
+    ) -> Self {
+        Worker {
+            pipeline,
+            downloads,
+            auto_download,
+            unload_after,
+            tasks: VecDeque::new(),
+            recordings: HashMap::new(),
+        }
+    }
+
+    fn ensure_model(&self, path: &Path) -> Result<()> {
+        if path.is_file() {
+            return Ok(());
+        }
+        match self.downloads.get(path) {
+            Some((label, source)) if self.auto_download => fetch_model(label, source, path),
+            Some((label, _)) => bail!(
+                "model {label} is not downloaded (run `diktat models download {label}` or set models.auto_download)"
+            ),
+            None => bail!("model file {} does not exist", path.display()),
+        }
+    }
+
+    /// Work through the messages. Tasks run in the order they came, so a
+    /// stopped recording is transcribed before anything asked for after it;
+    /// while no task waits, the recording that goes on is decoded a chunk at
+    /// a time.
+    fn run(mut self, rx: Receiver<WorkerMessage>, reports: Sender<JobReport>) {
+        loop {
+            let open = self.receive_waiting(&rx);
+            match self.work() {
+                Work::Report(report) => {
+                    if reports.send(report).is_err() {
+                        return;
+                    }
+                    continue;
+                }
+                Work::Done => continue,
+                Work::Idle if !open => return,
+                Work::Idle => {}
+            }
+            match rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(message) => self.receive(message),
+                Err(RecvTimeoutError::Timeout) => self.idle(),
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+        }
+    }
+
+    /// Do the next piece of work: the oldest task, else a chunk of a live
+    /// recording.
+    fn work(&mut self) -> Work {
+        if let Some(task) = self.tasks.pop_front() {
+            return match self.perform(task) {
+                Some(report) => Work::Report(report),
+                None => Work::Done,
+            };
+        }
+        if self.live_step() {
+            Work::Done
+        } else {
+            Work::Idle
+        }
+    }
+
+    /// Nothing happened for a while: unload the models not used lately. The
+    /// model of a recording stays loaded until its job.
+    fn idle(&mut self) {
+        if !self.unload_after.is_zero() && self.recordings.is_empty() {
+            self.pipeline.engine.unload_idle(self.unload_after);
+        }
+    }
+
+    /// Take every message that waits. False once the sender is gone.
+    fn receive_waiting(&mut self, rx: &Receiver<WorkerMessage>) -> bool {
+        loop {
+            match rx.try_recv() {
+                Ok(message) => self.receive(message),
+                Err(TryRecvError::Empty) => return true,
+                Err(TryRecvError::Disconnected) => return false,
+            }
+        }
+    }
+
+    fn receive(&mut self, message: WorkerMessage) {
+        match message {
+            WorkerMessage::Job(job) => self.tasks.push_back(Task::Job(job)),
+            WorkerMessage::Preload(path) => self.tasks.push_back(Task::Preload(path)),
+            WorkerMessage::Started {
+                recording,
+                profile,
+                model,
+                live,
+                generation,
+            } => {
+                let starting = Recording::Starting {
+                    profile,
+                    model,
+                    live,
+                    generation,
+                    audio: Vec::new(),
+                };
+                self.recordings.insert(recording, starting);
+                self.tasks.push_back(Task::Start(recording));
+            }
+            WorkerMessage::Audio { recording, samples } => {
+                match self.recordings.get_mut(&recording) {
+                    Some(Recording::Starting {
+                        live: true, audio, ..
+                    }) => audio.extend_from_slice(&samples),
+                    Some(Recording::Live { live, .. }) => {
+                        if let Err(e) = live.feed(&samples) {
+                            self.live_failed(recording, &e);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            WorkerMessage::Whole { recording } => match self.recordings.get_mut(&recording) {
+                Some(Recording::Starting { live, audio, .. }) => {
+                    *live = false;
+                    audio.clear();
+                }
+                Some(state) => *state = Recording::Whole,
+                None => {}
+            },
+            WorkerMessage::Discarded { recording } => {
+                self.recordings.remove(&recording);
+            }
+        }
+    }
+
+    fn perform(&mut self, task: Task) -> Option<JobReport> {
+        match task {
+            Task::Job(job) => return Some(self.process(job)),
+            Task::Preload(path) => {
+                if let Err(e) = self.load(&path) {
+                    log::error!("cannot preload model: {e:#}");
+                }
+            }
+            Task::Start(recording) => self.start(recording),
+        }
+        None
+    }
+
+    fn load(&mut self, path: &Path) -> Result<()> {
+        self.ensure_model(path)?;
+        self.pipeline.engine.preload(path)
+    }
+
+    /// Load the model of a recording that started, so that its
+    /// transcription does not wait for that, and prepare decoding it live.
+    fn start(&mut self, recording: u64) {
+        if !matches!(
+            self.recordings.get(&recording),
+            Some(Recording::Starting { .. })
+        ) {
+            return;
+        }
+        let Some(Recording::Starting {
+            profile,
+            model,
+            live,
+            generation,
+            audio,
+        }) = self.recordings.remove(&recording)
+        else {
+            return;
+        };
+        self.recordings.insert(recording, Recording::Whole);
+        if let Err(e) = self.load(&model) {
+            // The job reports it, should the model still be missing then.
+            log::debug!("cannot load the model of recording {recording}: {e:#}");
+            return;
+        }
+        if !live || self.pipeline.cancel.is_stale(generation) {
+            return;
+        }
+        // The audio that arrived while the model loaded.
+        let started = match LiveRecording::start(&mut self.pipeline.engine, profile, &model) {
+            Ok(Some(mut decoding)) => decoding.feed(&audio).map(|()| Some(decoding)),
+            other => other,
+        };
+        match started {
+            Ok(Some(live)) => {
+                log::debug!("decoding recording {recording} while it goes on");
+                let live = Box::new(live);
+                self.recordings
+                    .insert(recording, Recording::Live { live, generation });
+            }
+            Ok(None) => {}
+            Err(e) => self.live_failed(recording, &e),
+        }
+    }
+
+    /// Decode one chunk of a recording that goes on, if one is ready.
+    fn live_step(&mut self) -> bool {
+        let cancel = &self.pipeline.cancel;
+        let ready = self
+            .recordings
+            .iter_mut()
+            .find_map(|(id, state)| match state {
+                Recording::Live { live, generation }
+                    if live.ready() && !cancel.is_stale(*generation) =>
+                {
+                    Some((*id, live))
+                }
+                _ => None,
+            });
+        let Some((recording, live)) = ready else {
+            return false;
+        };
+        if let Err(e) = live.step(&mut self.pipeline.engine) {
+            self.live_failed(recording, &e);
+        }
+        true
+    }
+
+    /// Decoding a recording live failed: it is transcribed whole after the
+    /// stop.
+    fn live_failed(&mut self, recording: u64, e: &anyhow::Error) {
+        if !e.is::<Cancelled>() {
+            log::warn!(
+                "decoding while recording failed, the recording will be transcribed \
+                 after the stop: {e:#}"
+            );
+        }
+        self.recordings.insert(recording, Recording::Whole);
+    }
+
+    fn process(&mut self, job: Job) -> JobReport {
+        let live = match self.recordings.remove(&job.id) {
+            Some(Recording::Live { live, .. }) => Some(*live),
+            _ => None,
+        };
+        let result = self
+            .ensure_model(&job.model_path)
+            .and_then(|()| self.pipeline.process_live(&job, live));
+        JobReport {
+            id: job.id,
+            profile: job.profile.name.clone(),
+            result,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Feedback sounds
+// ---------------------------------------------------------------------------
+
+struct Feedback {
+    config: FeedbackConfig,
+    /// (samples, sample rate) per cue.
+    start: (Vec<f32>, u32),
+    stop: (Vec<f32>, u32),
+    cancel: (Vec<f32>, u32),
+}
+
+impl Feedback {
+    fn new(config: &FeedbackConfig) -> Feedback {
+        let load = |custom: &Option<PathBuf>, cue: Cue| -> (Vec<f32>, u32) {
+            if let Some(path) = custom {
+                match audio::read_wav(&crate::config::expand_tilde(path)) {
+                    Ok(sound) => return sound,
+                    Err(e) => log::warn!("feedback sound: {e:#}; using the built-in tone"),
+                }
+            }
+            (audio::cue_tone(cue, 48_000), 48_000)
+        };
+        Feedback {
+            start: load(&config.start_sound, Cue::Start),
+            stop: load(&config.stop_sound, Cue::Stop),
+            cancel: load(&config.cancel_sound, Cue::Cancel),
+            config: config.clone(),
+        }
+    }
+
+    fn play(&self, cue: Cue) {
+        if !self.config.enabled {
+            return;
+        }
+        let (samples, rate) = match cue {
+            Cue::Start => self.start.clone(),
+            Cue::Stop => self.stop.clone(),
+            Cue::Cancel => self.cancel.clone(),
+        };
+        let volume = self.config.volume;
+        let device = self.config.output_device.clone();
+        // Playback blocks for the length of the sound, so it gets its own thread.
+        let _ = std::thread::Builder::new()
+            .name("feedback".into())
+            .spawn(move || {
+                audio::silence_alsa_errors();
+                if let Err(e) = audio::play(&samples, rate, volume, device.as_deref()) {
+                    log::debug!("feedback sound failed: {e:#}");
+                }
+            });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Main loop
+// ---------------------------------------------------------------------------
+
+enum Event {
+    Shortcut(ShortcutMessage),
+    Control(ControlMessage),
+    Signal(i32),
+    Report(JobReport),
+}
+
+/// What a matcher binding index means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Binding {
+    Profile(usize),
+    Cancel,
+}
+
+/// Every configured shortcut in the order the matcher gets them, with what
+/// each one does: the profiles that have a shortcut, then the cancel shortcut.
+fn shortcut_bindings(resolved: &Resolved) -> (Vec<Binding>, Vec<Shortcut>) {
+    let mut bindings = Vec::new();
+    let mut shortcuts = Vec::new();
+    for (i, p) in resolved.profiles.iter().enumerate() {
+        if let Some(s) = &p.shortcut {
+            bindings.push(Binding::Profile(i));
+            shortcuts.push(s.clone());
+        }
+    }
+    if let Some(s) = &resolved.cancel_shortcut {
+        bindings.push(Binding::Cancel);
+        shortcuts.push(s.clone());
+    }
+    (bindings, shortcuts)
+}
+
+fn forward<T: Send + 'static>(rx: Receiver<T>, tx: Sender<Event>, wrap: fn(T) -> Event) {
+    std::thread::spawn(move || {
+        for item in rx {
+            if tx.send(wrap(item)).is_err() {
+                break;
+            }
+        }
+    });
+}
+
+/// How often the audio of a live recording goes to the worker.
+const LIVE_FEED_INTERVAL: Duration = Duration::from_millis(200);
+
+struct CurrentRecording {
+    id: u64,
+    live: bool,
+    fed: Instant,
+}
+
+struct Daemon<M> {
+    profiles: Vec<Arc<Profile>>,
+    models: Vec<ResolvedModel>,
+    default_profile: usize,
+    coordinator: Coordinator,
+    recorder: M,
+    feedback: Feedback,
+    cancel: CancelFlag,
+    engine_cancel: transcribe_cpp::CancelToken,
+    jobs: Sender<WorkerMessage>,
+    extra_recording: Duration,
+    /// Whether recordings are decoded while they go on.
+    live: bool,
+    /// The recording that goes on.
+    recording: Option<CurrentRecording>,
+    /// The id of the last recording; its job has the same id.
+    next_job: u64,
+    pending: usize,
+    completed: u64,
+    failed: u64,
+    /// Whether shortcuts work, as `diktat status` shows it.
+    shortcuts: String,
+}
+
+impl<M: Microphone> Daemon<M> {
+    /// `models` holds the resolved model of every profile, in profile order.
+    fn new(
+        resolved: &Resolved,
+        models: Vec<ResolvedModel>,
+        recorder: M,
+        jobs: Sender<WorkerMessage>,
+        cancel: CancelFlag,
+        engine_cancel: transcribe_cpp::CancelToken,
+    ) -> Daemon<M> {
+        let cfg = &resolved.config;
+        let profiles: Vec<_> = resolved.profiles.iter().cloned().map(Arc::new).collect();
+        let default_profile = profiles
+            .iter()
+            .position(|p| p.name == resolved.default_profile)
+            .unwrap_or(0);
+        let rules = profiles
+            .iter()
+            .map(|p| ProfileRule {
+                activation: p.activation,
+                hold_threshold: p.hold_threshold,
+                extends: profiles
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, other)| match (&p.shortcut, &other.shortcut) {
+                        (Some(mine), Some(theirs)) => mine.extends(theirs),
+                        _ => false,
+                    })
+                    .map(|(i, _)| i)
+                    .collect(),
+            })
+            .collect();
+        let max_recording = Duration::from_secs(cfg.audio.max_recording_secs);
+        Daemon {
+            coordinator: Coordinator::new(rules, max_recording),
+            recorder,
+            feedback: Feedback::new(&cfg.audio.feedback),
+            cancel,
+            engine_cancel,
+            jobs,
+            extra_recording: Duration::from_millis(cfg.audio.extra_recording_ms),
+            live: cfg.models.chunking.live && cfg.models.chunking.enabled && cfg.vad.enabled,
+            recording: None,
+            next_job: 0,
+            pending: 0,
+            completed: 0,
+            failed: 0,
+            shortcuts: "not registered".to_string(),
+            profiles,
+            models,
+            default_profile,
+        }
+    }
+
+    fn profile_index(&self, name: Option<&str>) -> Result<usize, String> {
+        match name {
+            None => Ok(self.default_profile),
+            Some(n) => self
+                .profiles
+                .iter()
+                .position(|p| p.name == n)
+                .ok_or_else(|| {
+                    format!(
+                        "unknown profile `{n}` (configured: {})",
+                        self.profiles
+                            .iter()
+                            .map(|p| p.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                }),
+        }
+    }
+
+    fn input(&mut self, input: Input) {
+        for action in self.coordinator.handle(input, Instant::now()) {
+            self.perform(action);
+        }
+    }
+
+    fn perform(&mut self, action: Action) {
+        match action {
+            Action::StartRecording { profile } => {
+                let name = self.profiles[profile].name.clone();
+                match self.recorder.start() {
+                    Ok(()) => {
+                        log::info!("[{name}] recording");
+                        self.feedback.play(Cue::Start);
+                        self.started(profile);
+                    }
+                    Err(e) => {
+                        log::error!("[{name}] cannot record: {e:#}");
+                        self.coordinator.recording_failed();
+                        self.feedback.play(Cue::Cancel);
+                    }
+                }
+            }
+            Action::TakeOverRecording { from, profile } => {
+                log::info!(
+                    "[{}] recording (taken over from {})",
+                    self.profiles[profile].name,
+                    self.profiles[from].name
+                );
+                self.taken_over(from, profile);
+            }
+            Action::StopRecording { profile } => {
+                if !self.extra_recording.is_zero() {
+                    std::thread::sleep(self.extra_recording);
+                }
+                let samples = self.recorder.stop();
+                self.feedback.play(Cue::Stop);
+                let p = self.profiles[profile].clone();
+                let id = match self.recording.take() {
+                    Some(recording) => recording.id,
+                    None => {
+                        self.next_job += 1;
+                        self.next_job
+                    }
+                };
+                log::info!(
+                    "[{}] recorded {:.1}s, transcribing with {}",
+                    p.name,
+                    audio::duration_secs(samples.len(), MODEL_RATE),
+                    self.models[profile].label
+                );
+                let job = Job {
+                    id,
+                    profile: p,
+                    model_path: self.models[profile].path.clone(),
+                    samples,
+                    generation: self.cancel.current(),
+                };
+                if self.jobs.send(WorkerMessage::Job(job)).is_ok() {
+                    self.pending += 1;
+                } else {
+                    log::error!("transcription worker is gone");
+                }
+            }
+            Action::DiscardRecording { profile } => {
+                self.recorder.discard();
+                if let Some(recording) = self.recording.take() {
+                    let _ = self.jobs.send(WorkerMessage::Discarded {
+                        recording: recording.id,
+                    });
+                    if recording.live {
+                        // Stop decoding it at once, even while no job is pending.
+                        self.cancel.cancel_all();
+                        self.engine_cancel.cancel();
+                    }
+                }
+                log::info!("[{}] recording cancelled", self.profiles[profile].name);
+                self.feedback.play(Cue::Cancel);
+            }
+            Action::CancelJobs => {
+                if self.pending > 0 {
+                    log::info!("cancelling {} pending transcription(s)", self.pending);
+                    self.cancel.cancel_all();
+                    self.engine_cancel.cancel();
+                }
+            }
+        }
+    }
+
+    /// A recording started: the worker loads its model now, and decodes
+    /// the recording while it goes on if it can.
+    fn started(&mut self, profile: usize) {
+        self.next_job += 1;
+        let recording = CurrentRecording {
+            id: self.next_job,
+            live: self.live,
+            fed: Instant::now(),
+        };
+        let started = WorkerMessage::Started {
+            recording: recording.id,
+            profile: self.profiles[profile].clone(),
+            model: self.models[profile].path.clone(),
+            live: recording.live,
+            generation: self.cancel.current(),
+        };
+        if self.jobs.send(started).is_err() {
+            log::error!("transcription worker is gone");
+        }
+        self.recording = Some(recording);
+    }
+
+    /// Another profile took the recording over. If it transcribes
+    /// differently, what was decoded so far is dropped and its model loaded.
+    fn taken_over(&mut self, from: usize, to: usize) {
+        let Some(recording) = &mut self.recording else {
+            return;
+        };
+        if self.models[from].path == self.models[to].path
+            && live::same_transcript(&self.profiles[from], &self.profiles[to])
+        {
+            return;
+        }
+        if recording.live {
+            recording.live = false;
+            let _ = self.jobs.send(WorkerMessage::Whole {
+                recording: recording.id,
+            });
+        }
+        if self.models[from].path != self.models[to].path {
+            let _ = self
+                .jobs
+                .send(WorkerMessage::Preload(self.models[to].path.clone()));
+        }
+    }
+
+    /// Send the audio recorded since the last time to the worker, when the
+    /// recording is decoded live.
+    fn feed_live(&mut self) {
+        let Some(recording) = &mut self.recording else {
+            return;
+        };
+        if !recording.live {
+            return;
+        }
+        recording.fed = Instant::now();
+        let samples = self.recorder.take_new();
+        if samples.is_empty() {
+            return;
+        }
+        let audio = WorkerMessage::Audio {
+            recording: recording.id,
+            samples,
+        };
+        if self.jobs.send(audio).is_err() {
+            recording.live = false;
+        }
+    }
+
+    /// Called often from the main loop.
+    fn pump(&mut self) {
+        if self
+            .recording
+            .as_ref()
+            .is_some_and(|r| r.live && r.fed.elapsed() >= LIVE_FEED_INTERVAL)
+        {
+            self.feed_live();
+        }
+    }
+
+    fn report(&mut self, report: JobReport) {
+        self.pending = self.pending.saturating_sub(1);
+        match report.result {
+            Ok(Outcome::Delivered { .. }) => self.completed += 1,
+            Ok(Outcome::NoSpeech) => log::info!("[{}] no speech detected", report.profile),
+            Ok(Outcome::EmptyTranscript) => {
+                log::info!("[{}] the model returned no text", report.profile)
+            }
+            Ok(Outcome::Cancelled) => {
+                log::info!("[{}] job {} cancelled", report.profile, report.id)
+            }
+            Err(e) => {
+                self.failed += 1;
+                log::error!("[{}] {e:#}", report.profile);
+                self.feedback.play(Cue::Cancel);
+            }
+        }
+    }
+
+    fn status(&self) -> Status {
+        let recording = self.coordinator.recording();
+        Status {
+            state: if recording.is_some() {
+                "recording"
+            } else if self.pending > 0 {
+                "transcribing"
+            } else {
+                "idle"
+            }
+            .to_string(),
+            recording_profile: recording.map(|i| self.profiles[i].name.clone()),
+            pending_jobs: self.pending,
+            profiles: self
+                .profiles
+                .iter()
+                .zip(&self.models)
+                .map(|(p, m)| ProfileStatus {
+                    name: p.name.clone(),
+                    shortcut: p.shortcut.as_ref().map(|s| s.to_string()),
+                    model: m.label.clone(),
+                    model_present: m.is_present(),
+                })
+                .collect(),
+            shortcuts: self.shortcuts.clone(),
+            completed: self.completed,
+            failed: self.failed,
+        }
+    }
+
+    fn control(&mut self, request: Request) -> Response {
+        match request {
+            Request::Toggle { profile } => match self.profile_index(profile.as_deref()) {
+                Ok(i) => {
+                    self.input(Input::Toggle { profile: i });
+                    self.state_response()
+                }
+                Err(e) => Response::error(e),
+            },
+            Request::Start { profile } => match self.profile_index(profile.as_deref()) {
+                Ok(i) => {
+                    self.input(Input::Start { profile: i });
+                    self.state_response()
+                }
+                Err(e) => Response::error(e),
+            },
+            Request::Stop => {
+                self.input(Input::Stop);
+                self.state_response()
+            }
+            Request::Cancel => {
+                self.input(Input::Cancel);
+                Response::ok("cancelled")
+            }
+            Request::Status => {
+                let status = self.status();
+                Response {
+                    ok: true,
+                    message: status.state.clone(),
+                    status: Some(status),
+                }
+            }
+        }
+    }
+
+    fn state_response(&self) -> Response {
+        match self.coordinator.recording() {
+            Some(i) => Response::ok(format!("recording ({})", self.profiles[i].name)),
+            None if self.pending > 0 => Response::ok("transcribing"),
+            None => Response::ok("idle"),
+        }
+    }
+}
+
+/// Removes the control socket when the daemon stops, including a start that
+/// fails after the socket was bound.
+struct SocketFile<'a>(&'a Path);
+
+impl Drop for SocketFile<'_> {
+    fn drop(&mut self) {
+        std::fs::remove_file(self.0).ok();
+    }
+}
+
+/// Run the daemon until SIGINT/SIGTERM.
+pub fn run(resolved: Resolved, options: RunOptions) -> Result<()> {
+    // Before the socket exists: from then on scripts and systemd see a running
+    // daemon, and a signal must not kill it while the speech engine starts
+    // (finding the GPUs can take seconds). Early signals wait for the main loop.
+    let mut signals = signal_hook::iterator::Signals::new([
+        signal_hook::consts::SIGINT,
+        signal_hook::consts::SIGTERM,
+        signal_hook::consts::SIGUSR2,
+    ])
+    .context("cannot install signal handlers")?;
+    let models = resolve_models(&resolved)?;
+    let (tx, rx) = mpsc::channel::<Event>();
+    {
+        let tx = tx.clone();
+        std::thread::Builder::new()
+            .name("signals".into())
+            .spawn(move || {
+                for signal in signals.forever() {
+                    if tx.send(Event::Signal(signal)).is_err() {
+                        break;
+                    }
+                }
+            })
+            .context("cannot start signal thread")?;
+    }
+    let listener = control::bind(&options.socket)?;
+    let _socket_file = SocketFile(&options.socket);
+    let cfg = &resolved.config;
+
+    engine::init_native_logging();
+    log::info!(
+        "diktat {} ({})",
+        env!("CARGO_PKG_VERSION"),
+        engine::engine_version()
+    );
+    log::debug!("compute devices: {:?}", engine::compute_devices());
+
+    let profiles = &resolved.profiles;
+    for (p, m) in profiles.iter().zip(&models) {
+        log::info!(
+            "profile {}: {} -> {}{}{}",
+            p.name,
+            p.shortcut
+                .as_ref()
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| "(no shortcut)".into()),
+            m.label,
+            match p.post_process.as_ref().map(|pp| pp.remote_host()) {
+                Some(Some(host)) => format!(" + LLM at {host}"),
+                Some(None) => " + LLM".to_string(),
+                None => String::new(),
+            },
+            if m.is_present() {
+                ""
+            } else {
+                " [not downloaded]"
+            }
+        );
+    }
+    let obsolete = cfg.hotkeys.obsolete();
+    if !obsolete.is_empty() {
+        log::warn!("{}", config::obsolete_options_message(&obsolete));
+    }
+
+    let needs_x11 = profiles
+        .iter()
+        .map(|p| p.output.method)
+        .any(|method| method.uses_xdotool() || method.uses_clipboard());
+    if needs_x11 && !options.dry_run && std::env::var_os("DISPLAY").is_none() {
+        log::warn!(
+            "DISPLAY is not set, so text cannot be pasted or typed. Under systemd run \
+             `systemctl --user import-environment DISPLAY XAUTHORITY` before starting the service."
+        );
+    }
+
+    // Worker: owns the engine, the LLM client and the output.
+    let engine = Engine::new(engine_options(&resolved)?);
+    let engine_cancel = engine.cancel_token();
+    let cancel = CancelFlag::default();
+    let (job_tx, job_rx) = mpsc::channel::<WorkerMessage>();
+    let (report_tx, report_rx) = mpsc::channel::<JobReport>();
+    let settings = PipelineSettings {
+        vad_enabled: cfg.vad.enabled,
+        text: cfg.text.clone(),
+        save_audio: options.save_audio.clone(),
+    };
+    let downloads: HashMap<PathBuf, (String, DownloadSource)> = models
+        .iter()
+        .filter_map(|m| {
+            m.download
+                .clone()
+                .map(|d| (m.path.clone(), (m.label.clone(), d)))
+        })
+        .collect();
+    let (auto_download, unload_after) = (
+        cfg.models.auto_download,
+        Duration::from_secs(cfg.models.unload_after_secs),
+    );
+    let dry_run = options.dry_run;
+    let worker_cancel = cancel.clone();
+    std::thread::Builder::new()
+        .name("worker".into())
+        .spawn(move || {
+            let sink: Box<dyn TextSink> = if dry_run {
+                Box::new(StdoutSink)
+            } else {
+                Box::new(DesktopSink::system())
+            };
+            let pipeline = Pipeline {
+                engine,
+                post: HttpLlm,
+                sink,
+                settings,
+                cancel: worker_cancel,
+            };
+            Worker::new(pipeline, downloads, auto_download, unload_after).run(job_rx, report_tx)
+        })
+        .context("cannot start worker thread")?;
+
+    // Fetch missing models now rather than in the middle of the first
+    // dictation, on a thread of their own so profiles whose model is already
+    // present stay usable meanwhile.
+    let mut to_fetch: Vec<(String, DownloadSource, PathBuf)> = Vec::new();
+    let mut seen: Vec<&Path> = Vec::new();
+    for m in &models {
+        if m.is_present() || seen.contains(&m.path.as_path()) {
+            continue;
+        }
+        seen.push(&m.path);
+        match &m.download {
+            Some(source) if cfg.models.auto_download => {
+                to_fetch.push((m.label.clone(), source.clone(), m.path.clone()))
+            }
+            _ => log::warn!(
+                "model {} is missing ({}); its profiles will fail until it is downloaded",
+                m.label,
+                m.path.display()
+            ),
+        }
+    }
+    if !to_fetch.is_empty() {
+        std::thread::Builder::new()
+            .name("download".into())
+            .spawn(move || {
+                for (label, source, path) in to_fetch {
+                    if let Err(e) = fetch_model(&label, &source, &path) {
+                        log::error!("{e:#}");
+                    }
+                }
+            })
+            .context("cannot start download thread")?;
+    }
+    for name in &cfg.models.preload {
+        if let Some(i) = profiles.iter().position(|p| &p.name == name) {
+            let _ = job_tx.send(WorkerMessage::Preload(models[i].path.clone()));
+        }
+    }
+
+    // Event sources.
+    forward(report_rx, tx.clone(), Event::Report);
+
+    let (control_tx, control_rx) = mpsc::channel::<ControlMessage>();
+    std::thread::Builder::new()
+        .name("control".into())
+        .spawn(move || control::serve(listener, control_tx))
+        .context("cannot start control thread")?;
+    forward(control_rx, tx.clone(), Event::Control);
+
+    let (bindings, shortcuts) = shortcut_bindings(&resolved);
+    let shortcut_state = register_shortcuts(shortcuts, &tx);
+    drop(tx);
+
+    let mut daemon = Daemon::new(
+        &resolved,
+        models,
+        Recorder::new(cfg.audio.input_device.clone()),
+        job_tx,
+        cancel,
+        engine_cancel,
+    );
+    daemon.shortcuts = shortcut_state;
+
+    log::info!("ready (control socket {})", options.socket.display());
+    let result = loop {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(Event::Shortcut(ShortcutMessage::Hotkey(event))) => {
+                dispatch_hotkey(&mut daemon, &bindings, event)
+            }
+            Ok(Event::Shortcut(ShortcutMessage::Lost(reason))) => {
+                log::error!(
+                    "the connection to the X server ended ({reason}); shortcuts no longer \
+                     work, `diktat toggle` still does"
+                );
+                daemon.shortcuts = format!("unavailable: X server connection lost ({reason})");
+            }
+            Ok(Event::Control((request, reply))) => {
+                let _ = reply.send(daemon.control(request));
+            }
+            Ok(Event::Signal(signal)) => {
+                if signal == signal_hook::consts::SIGUSR2 {
+                    let profile = daemon.default_profile;
+                    daemon.input(Input::Toggle { profile });
+                } else {
+                    log::info!("shutting down");
+                    break Ok(());
+                }
+            }
+            Ok(Event::Report(report)) => daemon.report(report),
+            Err(RecvTimeoutError::Timeout) => daemon.input(Input::Tick),
+            Err(RecvTimeoutError::Disconnected) => break Ok(()),
+        }
+        daemon.pump();
+    };
+    daemon.recorder.discard();
+    result
+}
+
+/// Register the shortcuts with the X server and forward their events to
+/// `tx`. Returns the state `diktat status` reports.
+fn register_shortcuts(shortcuts: Vec<Shortcut>, tx: &Sender<Event>) -> String {
+    if shortcuts.is_empty() {
+        log::warn!("no shortcuts configured; use `diktat toggle <profile>` to dictate");
+        return "none configured".to_string();
+    }
+    if std::env::var_os("DISPLAY").is_none() {
+        log::error!(
+            "DISPLAY is not set, so shortcuts cannot be registered with the X server \
+             (`diktat toggle` still works). Under systemd run \
+             `systemctl --user import-environment DISPLAY XAUTHORITY` before starting the service."
+        );
+        return "unavailable: DISPLAY is not set".to_string();
+    }
+    let count = shortcuts.len();
+    let (shortcut_tx, shortcut_rx) = mpsc::channel::<ShortcutMessage>();
+    match xgrab::register(shortcuts, shortcut_tx) {
+        Ok(warnings) => {
+            for w in &warnings {
+                log::warn!("{w}");
+            }
+            forward(shortcut_rx, tx.clone(), Event::Shortcut);
+            log::debug!(
+                "registered {} of {count} shortcut(s) with the X server",
+                count - warnings.len()
+            );
+            if warnings.is_empty() {
+                "registered".to_string()
+            } else {
+                format!("registered, {} with problems (see the log)", warnings.len())
+            }
+        }
+        Err(e) => {
+            log::error!("cannot register shortcuts (`diktat toggle` still works): {e:#}");
+            format!("unavailable: {e:#}")
+        }
+    }
+}
+
+fn dispatch_hotkey<M: Microphone>(
+    daemon: &mut Daemon<M>,
+    bindings: &[Binding],
+    event: HotkeyEvent,
+) {
+    match event {
+        HotkeyEvent::Pressed(i) => match bindings[i] {
+            Binding::Profile(profile) => {
+                log::debug!("shortcut down: {}", daemon.profiles[profile].name);
+                daemon.input(Input::Press { profile });
+            }
+            Binding::Cancel => {
+                log::debug!("cancel shortcut");
+                daemon.input(Input::Cancel);
+            }
+        },
+        HotkeyEvent::Released(i) => {
+            if let Binding::Profile(profile) = bindings[i] {
+                log::debug!("shortcut up: {}", daemon.profiles[profile].name);
+                daemon.input(Input::Release { profile });
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::hotkey::Matcher;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    /// What the fake microphone was asked to do.
+    #[derive(Default)]
+    struct MicState {
+        fail_start: bool,
+        recording: bool,
+        discarded: usize,
+        /// How often new audio was taken.
+        taken: usize,
+    }
+
+    #[derive(Clone, Default)]
+    struct FakeMic(Rc<RefCell<MicState>>);
+
+    impl Microphone for FakeMic {
+        fn start(&mut self) -> Result<()> {
+            let mut state = self.0.borrow_mut();
+            if state.fail_start {
+                bail!("no microphone");
+            }
+            state.recording = true;
+            Ok(())
+        }
+
+        fn take_new(&mut self) -> Vec<f32> {
+            let mut state = self.0.borrow_mut();
+            if !state.recording {
+                return Vec::new();
+            }
+            state.taken += 1;
+            vec![0.25; 160]
+        }
+
+        fn stop(&mut self) -> Vec<f32> {
+            let mut state = self.0.borrow_mut();
+            state.recording = false;
+            vec![0.25; 1600]
+        }
+
+        fn discard(&mut self) {
+            let mut state = self.0.borrow_mut();
+            state.recording = false;
+            state.discarded += 1;
+        }
+    }
+
+    const CONFIG: &str = r#"
+default_profile: beta
+audio:
+  extra_recording_ms: 0
+  feedback:
+    enabled: false
+hotkeys:
+  cancel: f10
+profiles:
+  alpha:
+    shortcut: f8
+    model: /models/alpha.gguf
+    activation: push_to_talk
+  beta:
+    shortcut: f9
+    model: /models/beta.gguf
+    activation: toggle
+"#;
+
+    const F8: u16 = 66;
+    const F9: u16 = 67;
+    const F10: u16 = 68;
+
+    /// A daemon with a fake microphone and no worker: queued jobs stay in `queued`.
+    struct Rig {
+        daemon: Daemon<FakeMic>,
+        mic: FakeMic,
+        queued: Receiver<WorkerMessage>,
+        resolved: Resolved,
+    }
+
+    fn rig(yaml: &str) -> Rig {
+        let resolved = Config::from_yaml(yaml)
+            .unwrap()
+            .resolve_with(&|_| None)
+            .unwrap();
+        let models = resolve_models(&resolved).unwrap();
+        let (jobs, queued) = mpsc::channel();
+        let mic = FakeMic::default();
+        let daemon = Daemon::new(
+            &resolved,
+            models,
+            mic.clone(),
+            jobs,
+            CancelFlag::default(),
+            transcribe_cpp::CancelToken::new(),
+        );
+        Rig {
+            daemon,
+            mic,
+            queued,
+            resolved,
+        }
+    }
+
+    fn start(profile: &str) -> Request {
+        Request::Start {
+            profile: Some(profile.to_string()),
+        }
+    }
+
+    fn toggle(profile: &str) -> Request {
+        Request::Toggle {
+            profile: Some(profile.to_string()),
+        }
+    }
+
+    /// The next job queued, past the messages about recordings and models.
+    fn next_job(t: &Rig) -> Job {
+        loop {
+            match t.queued.try_recv() {
+                Ok(WorkerMessage::Job(job)) => return job,
+                Ok(_) => {}
+                Err(e) => panic!("no job was queued: {e}"),
+            }
+        }
+    }
+
+    /// Everything sent to the worker since the last look.
+    fn sent(t: &Rig) -> Vec<WorkerMessage> {
+        t.queued.try_iter().collect()
+    }
+
+    fn queued_jobs(t: &Rig) -> Vec<Job> {
+        sent(t)
+            .into_iter()
+            .filter_map(|m| match m {
+                WorkerMessage::Job(job) => Some(job),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn recording(t: &Rig) -> Option<String> {
+        t.daemon.status().recording_profile
+    }
+
+    fn report(id: u64, result: Result<Outcome>) -> JobReport {
+        JobReport {
+            id,
+            profile: "alpha".to_string(),
+            result,
+        }
+    }
+
+    #[test]
+    fn start_and_stop_queue_a_job_for_the_named_profile() {
+        let mut t = rig(CONFIG);
+        let r = t.daemon.control(start("alpha"));
+        assert_eq!(r, Response::ok("recording (alpha)"));
+        assert!(t.mic.0.borrow().recording);
+        assert_eq!(t.daemon.status().state, "recording");
+        assert_eq!(recording(&t).as_deref(), Some("alpha"));
+        // A second start changes nothing while a recording runs.
+        let r = t.daemon.control(start("beta"));
+        assert_eq!(r, Response::ok("recording (alpha)"));
+
+        let r = t.daemon.control(Request::Stop);
+        assert_eq!(r, Response::ok("transcribing"));
+        assert!(!t.mic.0.borrow().recording);
+        let job = next_job(&t);
+        assert_eq!(job.id, 1);
+        assert_eq!(job.profile.name, "alpha");
+        assert_eq!(job.model_path, Path::new("/models/alpha.gguf"));
+        assert_eq!(job.samples.len(), 1600);
+        let status = t.daemon.status();
+        assert_eq!(status.state, "transcribing");
+        assert_eq!(status.pending_jobs, 1);
+        assert_eq!(status.recording_profile, None);
+    }
+
+    #[test]
+    fn toggle_without_a_name_uses_the_default_profile() {
+        let mut t = rig(CONFIG);
+        let r = t.daemon.control(Request::Toggle { profile: None });
+        assert_eq!(r, Response::ok("recording (beta)"));
+        // The second toggle stops what is recording, whichever profile it names.
+        let r = t.daemon.control(toggle("alpha"));
+        assert_eq!(r, Response::ok("transcribing"));
+        let job = next_job(&t);
+        assert_eq!(job.profile.name, "beta");
+        assert_eq!(job.model_path, Path::new("/models/beta.gguf"));
+    }
+
+    #[test]
+    fn the_first_profile_is_the_default_when_none_is_configured() {
+        let mut t = rig(&CONFIG.replace("default_profile: beta\n", ""));
+        let r = t.daemon.control(Request::Toggle { profile: None });
+        assert_eq!(r, Response::ok("recording (alpha)"));
+    }
+
+    #[test]
+    fn unknown_profile_is_refused_and_nothing_is_recorded() {
+        let mut t = rig(CONFIG);
+        for request in [start("gamma"), toggle("gamma")] {
+            let r = t.daemon.control(request);
+            assert!(!r.ok);
+            assert!(r.message.contains("unknown profile `gamma`"), "{r:?}");
+            assert!(r.message.contains("alpha, beta"), "{r:?}");
+        }
+        assert!(!t.mic.0.borrow().recording);
+        assert_eq!(t.daemon.status().state, "idle");
+    }
+
+    #[test]
+    fn a_microphone_that_cannot_start_leaves_the_daemon_idle_and_usable() {
+        let mut t = rig(CONFIG);
+        t.mic.0.borrow_mut().fail_start = true;
+        assert_eq!(t.daemon.control(start("alpha")), Response::ok("idle"));
+        assert_eq!(t.daemon.control(Request::Stop), Response::ok("idle"));
+        assert!(
+            t.queued.try_recv().is_err(),
+            "nothing is sent to the worker"
+        );
+
+        t.mic.0.borrow_mut().fail_start = false;
+        let r = t.daemon.control(start("alpha"));
+        assert_eq!(r, Response::ok("recording (alpha)"));
+    }
+
+    #[test]
+    fn cancel_discards_the_recording_and_invalidates_queued_jobs() {
+        let mut t = rig(CONFIG);
+        t.daemon.control(start("alpha"));
+        t.daemon.control(Request::Stop);
+        let queued = next_job(&t);
+        t.daemon.control(start("beta"));
+
+        let r = t.daemon.control(Request::Cancel);
+        assert_eq!(r, Response::ok("cancelled"));
+        assert_eq!(t.mic.0.borrow().discarded, 1);
+        assert!(queued_jobs(&t).is_empty(), "nothing is queued");
+        assert_eq!(recording(&t), None);
+        // The job that was already queued is stale now; the worker drops it.
+        assert!(t.daemon.cancel.is_stale(queued.generation));
+
+        // A recording made after the cancel is processed normally.
+        t.daemon.control(start("alpha"));
+        t.daemon.control(Request::Stop);
+        assert!(!t.daemon.cancel.is_stale(next_job(&t).generation));
+    }
+
+    #[test]
+    fn job_reports_update_the_counters() {
+        let mut t = rig(CONFIG);
+        for _ in 0..3 {
+            t.daemon.control(start("alpha"));
+            t.daemon.control(Request::Stop);
+        }
+        assert_eq!(t.daemon.status().pending_jobs, 3);
+        // Jobs are numbered and queued in the order they were recorded.
+        let ids: Vec<u64> = (0..3).map(|_| next_job(&t).id).collect();
+        assert_eq!(ids, [1, 2, 3]);
+
+        let delivered = Outcome::Delivered {
+            text: "hi".into(),
+            raw: "hi".into(),
+            post_processed: false,
+        };
+        t.daemon.report(report(1, Ok(delivered)));
+        t.daemon.report(report(2, Ok(Outcome::NoSpeech)));
+        assert_eq!(t.daemon.status().state, "transcribing");
+        let failure = Err(anyhow::anyhow!("no such model"));
+        t.daemon.report(report(3, failure));
+        let status = t.daemon.status();
+        assert_eq!(status.state, "idle");
+        assert_eq!(status.pending_jobs, 0);
+        // Only delivered text counts as completed; silence is neither.
+        assert_eq!(status.completed, 1);
+        assert_eq!(status.failed, 1);
+    }
+
+    #[test]
+    fn a_dead_worker_does_not_leave_phantom_jobs() {
+        let t = rig(CONFIG);
+        let mut daemon = t.daemon;
+        drop(t.queued);
+        daemon.control(start("alpha"));
+        assert_eq!(daemon.control(Request::Stop), Response::ok("idle"));
+        assert_eq!(daemon.status().pending_jobs, 0);
+    }
+
+    #[test]
+    fn status_lists_profiles_with_shortcut_and_model() {
+        let t = rig(CONFIG);
+        let status = t.daemon.status();
+        let names: Vec<&str> = status.profiles.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["alpha", "beta"]);
+        assert_eq!(status.profiles[0].shortcut.as_deref(), Some("f8"));
+        assert_eq!(status.profiles[1].model, "/models/beta.gguf");
+        assert!(!status.profiles[1].model_present);
+        assert_eq!(status.shortcuts, "not registered");
+    }
+
+    /// Feed key events through the real matcher and bindings, as `run` does.
+    fn keys(t: &mut Rig, matcher: &mut Matcher, events: &[(u16, i32)]) {
+        let (bindings, _) = shortcut_bindings(&t.resolved);
+        for (code, value) in events {
+            for event in matcher.on_key(*code, *value) {
+                dispatch_hotkey(&mut t.daemon, &bindings, event);
+            }
+        }
+    }
+
+    #[test]
+    fn shortcuts_drive_their_own_profile() {
+        let mut t = rig(CONFIG);
+        let mut matcher = Matcher::new(shortcut_bindings(&t.resolved).1);
+
+        // alpha is push-to-talk: it records while the key is held.
+        keys(&mut t, &mut matcher, &[(F8, 1)]);
+        assert_eq!(recording(&t).as_deref(), Some("alpha"));
+        keys(&mut t, &mut matcher, &[(F8, 0)]);
+        assert_eq!(next_job(&t).profile.name, "alpha");
+
+        // beta is a toggle: the release is ignored, the next press stops.
+        keys(&mut t, &mut matcher, &[(F9, 1), (F9, 0)]);
+        assert_eq!(recording(&t).as_deref(), Some("beta"));
+        keys(&mut t, &mut matcher, &[(F9, 1), (F9, 0)]);
+        assert_eq!(recording(&t), None);
+        assert_eq!(next_job(&t).profile.name, "beta");
+    }
+
+    #[test]
+    fn cancel_shortcut_discards_the_recording() {
+        let mut t = rig(CONFIG);
+        let mut matcher = Matcher::new(shortcut_bindings(&t.resolved).1);
+        let events = [(F8, 1), (F10, 1), (F10, 0), (F8, 0)];
+        keys(&mut t, &mut matcher, &events);
+        assert_eq!(recording(&t), None);
+        assert_eq!(t.mic.0.borrow().discarded, 1);
+        assert!(queued_jobs(&t).is_empty(), "nothing is queued");
+    }
+
+    #[test]
+    fn a_longer_chord_joining_a_held_shortcut_records_for_its_own_profile() {
+        let yaml = r#"
+audio:
+  extra_recording_ms: 0
+  feedback:
+    enabled: false
+defaults:
+  activation: push_to_talk
+profiles:
+  english: {shortcut: right_ctrl, model: /models/en.gguf}
+  german: {shortcut: right_ctrl+right_alt, model: /models/de.gguf}
+  spanish: {shortcut: right_alt+m, model: /models/es.gguf}
+"#;
+        const RIGHT_CTRL: u16 = 97;
+        const RIGHT_ALT: u16 = 100;
+        const M: u16 = 50;
+        let mut t = rig(yaml);
+        let mut matcher = Matcher::new(shortcut_bindings(&t.resolved).1);
+
+        keys(&mut t, &mut matcher, &[(RIGHT_CTRL, 1)]);
+        assert_eq!(recording(&t).as_deref(), Some("english"));
+        keys(&mut t, &mut matcher, &[(RIGHT_ALT, 1)]);
+        assert_eq!(recording(&t).as_deref(), Some("german"));
+        keys(&mut t, &mut matcher, &[(RIGHT_ALT, 0), (RIGHT_CTRL, 0)]);
+        assert_eq!(next_job(&t).profile.name, "german");
+        assert!(queued_jobs(&t).is_empty(), "one recording, one job");
+
+        keys(&mut t, &mut matcher, &[(RIGHT_CTRL, 1), (RIGHT_CTRL, 0)]);
+        assert_eq!(next_job(&t).profile.name, "english");
+
+        // Right alt alone starts nothing; with m it is Spanish.
+        keys(&mut t, &mut matcher, &[(RIGHT_ALT, 1)]);
+        assert_eq!(recording(&t), None);
+        keys(&mut t, &mut matcher, &[(M, 1)]);
+        assert_eq!(recording(&t).as_deref(), Some("spanish"));
+        keys(&mut t, &mut matcher, &[(M, 0), (RIGHT_ALT, 0)]);
+        assert_eq!(next_job(&t).profile.name, "spanish");
+    }
+
+    #[test]
+    fn a_profile_without_a_shortcut_has_no_binding() {
+        let yaml = CONFIG.replace("    shortcut: f8\n", "");
+        let resolved = Config::from_yaml(&yaml)
+            .unwrap()
+            .resolve_with(&|_| None)
+            .unwrap();
+        let (bindings, shortcuts) = shortcut_bindings(&resolved);
+        assert_eq!(bindings, [Binding::Profile(1), Binding::Cancel]);
+        let shown: Vec<String> = shortcuts.iter().map(|s| s.to_string()).collect();
+        assert_eq!(shown, ["f9", "f10"]);
+    }
+
+    // -- Recordings decoded while they go on --------------------------------
+
+    /// `CONFIG` with live decoding set explicitly.
+    fn live_config(chunking: &str, vad: bool) -> String {
+        format!("{CONFIG}models:\n  chunking: {chunking}\nvad:\n  enabled: {vad}\n")
+    }
+
+    /// Pretend the audio last went to the worker long enough ago.
+    fn feed_due(t: &mut Rig) {
+        let recording = t.daemon.recording.as_mut().expect("a recording");
+        recording.fed = Instant::now()
+            .checked_sub(LIVE_FEED_INTERVAL)
+            .expect("an instant before now");
+    }
+
+    #[test]
+    fn a_live_recording_announces_its_model_at_the_start_and_sends_audio_meanwhile() {
+        let mut t = rig(&live_config("{enabled: true, live: true}", true));
+        t.daemon.control(start("alpha"));
+        let messages = sent(&t);
+        let [WorkerMessage::Started {
+            recording,
+            profile,
+            model,
+            live,
+            generation,
+        }] = &messages[..]
+        else {
+            panic!("the worker learns of the recording at its start");
+        };
+        assert_eq!(*recording, 1);
+        assert_eq!(profile.name, "alpha");
+        assert_eq!(model, Path::new("/models/alpha.gguf"));
+        assert!(*live);
+        assert!(!t.daemon.cancel.is_stale(*generation));
+
+        feed_due(&mut t);
+        t.daemon.pump();
+        let messages = sent(&t);
+        let [WorkerMessage::Audio { recording, samples }] = &messages[..] else {
+            panic!("new audio goes to the worker");
+        };
+        assert_eq!((*recording, samples.len()), (1, 160));
+
+        t.daemon.control(Request::Stop);
+        let jobs = queued_jobs(&t);
+        assert_eq!(jobs.len(), 1);
+        // The job carries the id of its recording and the whole recording.
+        assert_eq!(jobs[0].id, 1);
+        assert_eq!(jobs[0].samples.len(), 1600);
+    }
+
+    #[test]
+    fn recordings_are_not_decoded_live_when_switched_off() {
+        for (chunking, vad) in [
+            ("{enabled: true, live: false}", true),
+            ("{enabled: false, live: true}", true),
+            ("{enabled: true, live: true}", false),
+        ] {
+            let mut t = rig(&live_config(chunking, vad));
+            t.daemon.control(start("alpha"));
+            let messages = sent(&t);
+            // The model is still loaded at the start.
+            let [WorkerMessage::Started { live: false, .. }] = &messages[..] else {
+                panic!("{chunking}, vad {vad}: not live");
+            };
+            feed_due(&mut t);
+            t.daemon.pump();
+            assert!(sent(&t).is_empty());
+            assert_eq!(t.mic.0.borrow().taken, 0);
+            t.daemon.control(Request::Stop);
+            assert_eq!(queued_jobs(&t).len(), 1);
+        }
+    }
+
+    /// Record with `english` and take the recording over with a profile
+    /// configured as `other`; what the worker is sent at the take-over.
+    fn take_over(other: &str) -> (Rig, Vec<WorkerMessage>) {
+        let yaml = format!(
+            r#"
+audio:
+  extra_recording_ms: 0
+  feedback:
+    enabled: false
+defaults:
+  activation: push_to_talk
+  language: en
+models:
+  chunking: {{enabled: true, live: true}}
+profiles:
+  english: {{shortcut: right_ctrl, model: /models/en.gguf}}
+  other: {{shortcut: right_ctrl+right_alt, {other}}}
+"#
+        );
+        const RIGHT_CTRL: u16 = 97;
+        const RIGHT_ALT: u16 = 100;
+        let mut t = rig(&yaml);
+        let mut matcher = Matcher::new(shortcut_bindings(&t.resolved).1);
+        keys(&mut t, &mut matcher, &[(RIGHT_CTRL, 1)]);
+        assert!(matches!(
+            &sent(&t)[..],
+            [WorkerMessage::Started { live: true, .. }]
+        ));
+        keys(&mut t, &mut matcher, &[(RIGHT_ALT, 1)]);
+        assert_eq!(recording(&t).as_deref(), Some("other"));
+        let messages = sent(&t);
+        (t, messages)
+    }
+
+    #[test]
+    fn a_take_over_by_another_model_drops_live_decoding_and_loads_that_model() {
+        let (mut t, messages) = take_over("model: /models/de.gguf");
+        let [WorkerMessage::Whole { recording: 1 }, WorkerMessage::Preload(model)] = &messages[..]
+        else {
+            panic!("the recording is transcribed whole");
+        };
+        assert_eq!(model, Path::new("/models/de.gguf"));
+        // No more audio goes to the worker.
+        feed_due(&mut t);
+        t.daemon.pump();
+        assert!(sent(&t).is_empty());
+    }
+
+    #[test]
+    fn a_take_over_by_another_transcript_drops_live_decoding() {
+        for other in [
+            "model: /models/en.gguf, language: de",
+            "model: /models/en.gguf, translate: true",
+            "model: /models/en.gguf, custom_words: [diktat]",
+        ] {
+            let (_, messages) = take_over(other);
+            assert!(
+                matches!(&messages[..], [WorkerMessage::Whole { recording: 1 }]),
+                "{other}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_take_over_that_transcribes_alike_keeps_live_decoding() {
+        let (mut t, messages) = take_over("model: /models/en.gguf, hold_threshold_ms: 900");
+        assert!(messages.is_empty());
+        feed_due(&mut t);
+        t.daemon.pump();
+        assert!(matches!(
+            &sent(&t)[..],
+            [WorkerMessage::Audio { recording: 1, .. }]
+        ));
+    }
+
+    #[test]
+    fn a_discarded_live_recording_stops_its_decoding_at_once() {
+        let mut t = rig(&live_config("{enabled: true, live: true}", true));
+        t.daemon.control(start("alpha"));
+        let Some(WorkerMessage::Started { generation, .. }) = sent(&t).into_iter().next() else {
+            panic!("a start");
+        };
+        t.daemon.control(Request::Cancel);
+        assert!(matches!(
+            &sent(&t)[..],
+            [WorkerMessage::Discarded { recording: 1 }]
+        ));
+        // Even with no job pending, a chunk being decoded is aborted.
+        assert!(t.daemon.cancel.is_stale(generation));
+        assert!(t.daemon.engine_cancel.is_cancelled());
+        assert!(t.daemon.recording.is_none());
+    }
+
+    // -- The worker ---------------------------------------------------------
+
+    use crate::config::{OutputConfig, PostProcessSpec, TextConfig};
+    use crate::live::testing::{self as fake, FakeEngine};
+
+    impl Models for FakeEngine {
+        fn preload(&mut self, path: &Path) -> Result<()> {
+            self.loaded.push(path.to_path_buf());
+            Ok(())
+        }
+
+        fn unload_idle(&mut self, _ttl: Duration) {
+            self.unloads += 1;
+        }
+    }
+
+    struct NoLlm;
+
+    impl PostProcessor for NoLlm {
+        fn post_process(&self, _spec: &PostProcessSpec, _transcript: &str) -> Result<String> {
+            bail!("no profile here is post-processed")
+        }
+    }
+
+    #[derive(Default)]
+    struct Typed(Vec<String>);
+
+    impl TextSink for Typed {
+        fn emit(&mut self, text: &str, _output: &OutputConfig, _profile: &str) -> Result<()> {
+            self.0.push(text.to_string());
+            Ok(())
+        }
+    }
+
+    struct WorkerRig {
+        worker: Worker<FakeEngine, NoLlm, Typed>,
+        model: tempfile::NamedTempFile,
+        profile: Arc<Profile>,
+    }
+
+    fn worker(engine: FakeEngine) -> WorkerRig {
+        let pipeline = Pipeline {
+            engine,
+            post: NoLlm,
+            sink: Typed::default(),
+            settings: PipelineSettings {
+                vad_enabled: true,
+                text: TextConfig::default(),
+                save_audio: None,
+            },
+            cancel: CancelFlag::default(),
+        };
+        WorkerRig {
+            worker: Worker::new(pipeline, HashMap::new(), false, Duration::from_secs(60)),
+            model: tempfile::NamedTempFile::new().unwrap(),
+            profile: Arc::new(fake::profile()),
+        }
+    }
+
+    fn live_engine() -> FakeEngine {
+        FakeEngine {
+            plan: Some(fake::plan()),
+            ..FakeEngine::default()
+        }
+    }
+
+    /// About a minute of speech in sentences of 18 s.
+    fn dictation() -> Vec<f32> {
+        fake::recording(&[
+            (true, 18.0),
+            (false, 1.0),
+            (true, 18.0),
+            (false, 1.0),
+            (true, 18.0),
+            (false, 1.0),
+            (true, 5.0),
+        ])
+    }
+
+    impl WorkerRig {
+        fn started(&mut self, recording: u64, live: bool) {
+            let generation = self.worker.pipeline.cancel.current();
+            self.worker.receive(WorkerMessage::Started {
+                recording,
+                profile: self.profile.clone(),
+                model: self.model.path().to_path_buf(),
+                live,
+                generation,
+            });
+        }
+
+        /// Audio as the daemon sends it, in pieces of 200 ms.
+        fn audio(&mut self, recording: u64, samples: &[f32]) {
+            for piece in samples.chunks(3200) {
+                self.worker.receive(WorkerMessage::Audio {
+                    recording,
+                    samples: piece.to_vec(),
+                });
+            }
+        }
+
+        fn job(&self, id: u64, samples: Vec<f32>) -> WorkerMessage {
+            WorkerMessage::Job(Job {
+                id,
+                profile: self.profile.clone(),
+                model_path: self.model.path().to_path_buf(),
+                samples,
+                generation: self.worker.pipeline.cancel.current(),
+            })
+        }
+
+        /// Work until nothing is left to do; the reports of the jobs done.
+        fn work(&mut self) -> Vec<JobReport> {
+            let mut reports = Vec::new();
+            loop {
+                match self.worker.work() {
+                    Work::Report(report) => reports.push(report),
+                    Work::Done => {}
+                    Work::Idle => return reports,
+                }
+            }
+        }
+
+        /// How many chunks were decoded on their own.
+        fn parts(&self) -> usize {
+            self.worker.pipeline.engine.parts.len()
+        }
+    }
+
+    /// The transcript a job delivered, before text processing.
+    fn delivered(report: &JobReport) -> &str {
+        match &report.result {
+            Ok(Outcome::Delivered { raw, .. }) => raw,
+            other => panic!("job {}: {other:?}", report.id),
+        }
+    }
+
+    #[test]
+    fn a_recording_is_decoded_while_it_goes_on_and_finished_at_the_stop() {
+        let mut r = worker(live_engine());
+        let samples = dictation();
+        r.started(1, true);
+        assert!(r.work().is_empty());
+        // The model is loaded at the start, before any audio.
+        assert_eq!(r.worker.pipeline.engine.loaded, [r.model.path()]);
+
+        r.audio(1, &samples);
+        assert!(r.work().is_empty());
+        let while_recording = r.parts();
+        assert!(while_recording >= 2, "{while_recording} chunk(s)");
+
+        r.worker.receive(r.job(1, samples.clone()));
+        let reports = r.work();
+        assert_eq!(reports.len(), 1);
+        let text = delivered(&reports[0]);
+        assert!(text.starts_with("[1-"), "{text}");
+        assert!(text.ends_with(&format!("-{}]", samples.len())), "{text}");
+        // Only the last chunk was left for the stop.
+        assert_eq!(r.parts(), while_recording + 1);
+        assert!(r.worker.recordings.is_empty());
+    }
+
+    #[test]
+    fn a_stopped_recording_is_transcribed_before_a_live_one_is_decoded() {
+        let mut r = worker(live_engine());
+        r.started(2, true);
+        r.audio(2, &dictation());
+        r.worker.receive(r.job(1, fake::recording(&[(true, 3.0)])));
+        match r.worker.work() {
+            Work::Done => {} // the model of recording 2 is loaded
+            _ => panic!("the start of recording 2 came first"),
+        }
+        let Work::Report(report) = r.worker.work() else {
+            panic!("the stopped recording comes next");
+        };
+        assert_eq!(report.id, 1);
+        assert_eq!(r.parts(), 0, "nothing of recording 2 was decoded yet");
+        assert!(r.work().is_empty());
+        assert!(r.parts() >= 2);
+    }
+
+    #[test]
+    fn a_failed_live_decoding_falls_back_to_the_whole_recording() {
+        for engine in [
+            FakeEngine {
+                fail_part: true,
+                ..live_engine()
+            },
+            FakeEngine {
+                fail_feed: true,
+                ..live_engine()
+            },
+        ] {
+            let mut r = worker(engine);
+            let samples = dictation();
+            r.started(1, true);
+            r.work();
+            r.audio(1, &samples);
+            r.work();
+            r.worker.pipeline.engine.fail_part = false;
+            r.worker.receive(r.job(1, samples));
+            let reports = r.work();
+            let text = delivered(&reports[0]);
+            assert!(text.starts_with("whole of"), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_recording_handed_to_another_transcript_is_transcribed_whole() {
+        let mut r = worker(live_engine());
+        let samples = dictation();
+        r.started(1, true);
+        r.audio(1, &samples);
+        r.work();
+        r.worker.receive(WorkerMessage::Whole { recording: 1 });
+        r.worker.receive(r.job(1, samples));
+        let reports = r.work();
+        assert!(delivered(&reports[0]).starts_with("whole of"));
+    }
+
+    #[test]
+    fn a_take_over_before_the_start_keeps_the_recording_tracked() {
+        let mut r = worker(live_engine());
+        r.worker.receive(r.job(1, fake::recording(&[(true, 3.0)])));
+        r.started(2, true);
+        r.worker.receive(WorkerMessage::Whole { recording: 2 });
+        let reports = r.work();
+        assert_eq!(reports.len(), 1);
+        assert!(r.worker.recordings.contains_key(&2));
+        assert_eq!(r.worker.pipeline.engine.loaded, [r.model.path()]);
+        r.worker.idle();
+        assert_eq!(r.worker.pipeline.engine.unloads, 0);
+
+        let samples = dictation();
+        r.audio(2, &samples);
+        r.worker.receive(r.job(2, samples));
+        let reports = r.work();
+        assert!(delivered(&reports[0]).starts_with("whole of"));
+        assert_eq!(r.parts(), 0);
+        assert!(r.worker.recordings.is_empty());
+    }
+
+    #[test]
+    fn a_cancelled_recording_is_not_decoded_further() {
+        let mut r = worker(live_engine());
+        r.started(1, true);
+        r.work();
+        r.worker.pipeline.cancel.cancel_all();
+        r.audio(1, &dictation());
+        assert!(r.work().is_empty());
+        assert_eq!(r.parts(), 0);
+        r.worker.receive(WorkerMessage::Discarded { recording: 1 });
+        assert!(r.worker.recordings.is_empty());
+    }
+
+    #[test]
+    fn models_stay_loaded_while_a_recording_goes_on() {
+        let mut r = worker(FakeEngine::default());
+        r.started(1, false);
+        r.work();
+        assert_eq!(r.worker.pipeline.engine.loaded, [r.model.path()]);
+        r.worker.idle();
+        assert_eq!(r.worker.pipeline.engine.unloads, 0);
+        r.worker.receive(WorkerMessage::Discarded { recording: 1 });
+        r.worker.idle();
+        assert_eq!(r.worker.pipeline.engine.unloads, 1);
+    }
+
+    #[test]
+    fn the_worker_finishes_its_jobs_before_it_ends() {
+        let r = worker(live_engine());
+        let samples = dictation();
+        let (tx, rx) = mpsc::channel();
+        let generation = r.worker.pipeline.cancel.current();
+        tx.send(WorkerMessage::Started {
+            recording: 1,
+            profile: r.profile.clone(),
+            model: r.model.path().to_path_buf(),
+            live: true,
+            generation,
+        })
+        .unwrap();
+        for piece in samples.chunks(3200) {
+            let audio = WorkerMessage::Audio {
+                recording: 1,
+                samples: piece.to_vec(),
+            };
+            tx.send(audio).unwrap();
+        }
+        tx.send(r.job(1, samples)).unwrap();
+        drop(tx);
+        let (report_tx, reports) = mpsc::channel();
+        r.worker.run(rx, report_tx);
+        let reports: Vec<JobReport> = reports.try_iter().collect();
+        assert_eq!(reports.len(), 1);
+        assert!(delivered(&reports[0]).starts_with("[1-"));
+    }
+}

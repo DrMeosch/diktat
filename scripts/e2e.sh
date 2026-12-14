@@ -1,0 +1,368 @@
+#!/usr/bin/env bash
+# End-to-end test of a built diktat binary on a machine without a sound card,
+# keyboard or X server (a CI agent, a container, a server).
+#
+#   scripts/e2e.sh [path/to/diktat]        default: target/release/diktat
+#
+# What is real: the binary, the model download from Hugging Face with its
+# checksum, the ALSA capture and playback path (cpal), resampling, Silero VAD,
+# the speech engine, the control socket, SIGUSR2, the external-script output
+# and the shutdown.
+#
+# What is simulated: the microphone is a PulseAudio null sink whose monitor is
+# the default recording device, and tests/fixtures/jfk.wav is played into it
+# in real time. Shortcuts are replaced by the control socket and SIGUSR2,
+# because they need an X server (`cargo test --test x11` covers them on Xvfb).
+#
+# Needs: pulseaudio, pulseaudio-utils (pactl, paplay), the ALSA PulseAudio
+# plugin (libasound2-plugins on Debian/Ubuntu, pulseaudio-alsa on Arch),
+# python3 and network access to Hugging Face. Everything the test writes
+# stays in one temporary directory, which is also HOME for the run.
+#
+# Environment:
+#   DIKTAT_E2E_MODELS  two catalog ids: the profile driven through the control
+#                      socket and the default profile driven by SIGUSR2
+#   DIKTAT_E2E_DIR     keep logs, recordings and transcripts here instead of
+#                      deleting them
+
+set -euo pipefail
+
+repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+bin=$(realpath "${1:-$repo/target/release/diktat}")
+wav=$repo/tests/fixtures/jfk.wav
+phrase="ask not what your country can do for you" # spoken in the recording
+read -r model_socket model_signal <<<"${DIKTAT_E2E_MODELS:-whisper-tiny moonshine-tiny}"
+
+[ -x "$bin" ] || { echo "no diktat binary at $bin (build it with: cargo build --release)" >&2; exit 2; }
+[ -n "${model_signal:-}" ] || { echo "DIKTAT_E2E_MODELS must name two models" >&2; exit 2; }
+for tool in pulseaudio pactl paplay python3; do
+    command -v "$tool" >/dev/null || { echo "missing tool: $tool" >&2; exit 2; }
+done
+
+if [ -n "${DIKTAT_E2E_DIR:-}" ]; then
+    mkdir -p "$DIKTAT_E2E_DIR"
+    work=$(realpath "$DIKTAT_E2E_DIR")
+    keep=1
+else
+    work=$(mktemp -d)
+    keep=0
+fi
+
+# A private HOME keeps the user's configuration, models and PulseAudio out of the test.
+export HOME=$work/home
+export XDG_CONFIG_HOME=$HOME/.config XDG_DATA_HOME=$HOME/.local/share XDG_RUNTIME_DIR=$work/run
+# JOURNAL_STREAM: under systemd diktat leaves timestamps to journald; here they belong in the log.
+unset DISPLAY WAYLAND_DISPLAY PULSE_SERVER JOURNAL_STREAM
+out=$work/typed.tsv
+# A directory kept from an earlier run must not add to this run's results.
+rm -rf "$work/audio" "$out"
+mkdir -p "$XDG_CONFIG_HOME/diktat" "$XDG_DATA_HOME" "$XDG_RUNTIME_DIR" "$work/audio"
+# --save-audio refuses a directory other users can write to, whatever the umask.
+chmod 700 "$XDG_RUNTIME_DIR" "$work/audio"
+
+daemon_log=$work/daemon.log
+daemon_pid=
+failures=0
+
+step() { printf '\n=== %s\n' "$*"; }
+# The command line goes to stderr, so `run ... | tee file` keeps only the output.
+run() { printf '$ %s\n' "$*" >&2; "$@"; }
+fail() { printf 'FAIL: %s\n' "$*"; failures=$((failures + 1)); }
+pass() { printf 'ok: %s\n' "$*"; }
+
+cleanup() {
+    status=$?
+    if [ -n "$daemon_pid" ] && kill -0 "$daemon_pid" 2>/dev/null; then
+        kill -TERM "$daemon_pid" 2>/dev/null || true
+        wait "$daemon_pid" 2>/dev/null || true
+    fi
+    pulseaudio --kill 2>/dev/null || true
+    if [ "$status" -ne 0 ] || [ "$failures" -ne 0 ]; then
+        step "daemon log"
+        cat "$daemon_log" 2>/dev/null || true
+        step "pulseaudio log"
+        cat "$work/pulse.log" 2>/dev/null || true
+    fi
+    [ "$keep" -eq 1 ] || rm -rf "$work"
+}
+trap cleanup EXIT
+
+# Lowercase without punctuation, so "Ask not, what" and "ask not what" compare equal.
+normalize() { tr '[:upper:]' '[:lower:]' | tr -d '[:punct:]' | tr -s '[:space:]' ' '; }
+
+# Reads a transcript on stdin. No `grep -q`: with pipefail an early exit would look like a failure.
+contains_phrase() { normalize | grep -F "$phrase" >/dev/null; }
+
+# Field of `diktat status --json`.
+status_field() {
+    "$bin" status --json | python3 -c 'import json, sys; print(json.load(sys.stdin)[sys.argv[1]])' "$1"
+}
+
+# Wait until no recording is queued or being transcribed.
+wait_idle() {
+    local deadline=$((SECONDS + 300))
+    while [ "$(status_field pending_jobs)" != 0 ]; do
+        kill -0 "$daemon_pid" 2>/dev/null || { fail "the daemon died"; return 1; }
+        [ "$SECONDS" -lt "$deadline" ] || { fail "transcription did not finish in 300 s"; return 1; }
+        sleep 0.5
+    done
+}
+
+# Play the recording into the virtual microphone, in real time.
+speak() {
+    paplay --device=diktat_mic "$wav"
+    # Let the last samples travel through the monitor source before the recording stops.
+    sleep 0.5
+}
+
+typed_lines() { [ -f "$out" ] && wc -l <"$out" || echo 0; }
+
+# Did line $2 of the script's output come from profile $1 and hold the recording's words?
+typed_by() {
+    local line
+    line=$(sed -n "${2}p" "$out")
+    [ "${line%%$'\t'*}" = "$1" ] && contains_phrase <<<"${line#*$'\t'}"
+}
+
+# ---------------------------------------------------------------------------
+step "virtual sound card (PulseAudio null sinks)"
+# ---------------------------------------------------------------------------
+cat >"$HOME/.asoundrc" <<'EOF'
+pcm.!default { type pulse }
+ctl.!default { type pulse }
+EOF
+run pulseaudio -n --daemonize=yes --exit-idle-time=-1 --log-target="file:$work/pulse.log" \
+    --load=module-native-protocol-unix \
+    --load="module-null-sink sink_name=diktat_speaker" \
+    --load="module-null-sink sink_name=diktat_mic"
+run pactl set-default-sink diktat_speaker
+run pactl set-default-source diktat_mic.monitor
+run pactl info | grep -E '^Default (Sink|Source)' || true
+
+# ---------------------------------------------------------------------------
+step "configuration"
+# ---------------------------------------------------------------------------
+cat >"$work/typed.sh" <<'EOF'
+#!/bin/sh
+# diktat's external_script: the text on stdin, the profile name as $1.
+printf '%s\t%s\n' "$1" "$(cat)" >>"$DIKTAT_E2E_OUT"
+EOF
+chmod +x "$work/typed.sh"
+export DIKTAT_E2E_OUT=$out
+
+cat >"$XDG_CONFIG_HOME/diktat/config.yml" <<EOF
+default_profile: signal
+output:
+  method: external_script
+  script: $work/typed.sh
+profiles:
+  socket:
+    # Without an X server the shortcut cannot be registered; the daemon says so
+    # and keeps working through the control socket.
+    shortcut: f13
+    model: $model_socket
+  signal:
+    model: $model_signal
+    language: en
+EOF
+run cat "$XDG_CONFIG_HOME/diktat/config.yml"
+run "$bin" --version
+run "$bin" check
+
+# ---------------------------------------------------------------------------
+step "model download"
+# ---------------------------------------------------------------------------
+run "$bin" models download
+run "$bin" models download
+"$bin" models list --all >"$work/models.txt"
+downloaded=$(awk -v a="$model_socket" -v b="$model_signal" \
+    '$1 == "*" && ($2 == a || $2 == b)' "$work/models.txt" | wc -l)
+if [ "$downloaded" -eq 2 ]; then
+    pass "models list --all marks both models as downloaded"
+else
+    cat "$work/models.txt"
+    fail "models list --all marks $downloaded of the two models as downloaded"
+fi
+run "$bin" check | tee "$work/check.txt"
+if grep -F 'not downloaded' "$work/check.txt" >/dev/null; then
+    fail "check still reports a missing model"
+else
+    pass "check reports no missing model"
+fi
+
+# ---------------------------------------------------------------------------
+step "devices"
+# ---------------------------------------------------------------------------
+run "$bin" devices | tee "$work/devices.txt"
+if sed -n '/^Microphones:/,/^$/p' "$work/devices.txt" | grep -F '(default)' >/dev/null; then
+    pass "a default microphone is listed"
+else
+    fail "no default microphone is listed"
+fi
+
+# ---------------------------------------------------------------------------
+step "diktat transcribe (file in, text out)"
+# ---------------------------------------------------------------------------
+for profile in socket signal; do
+    run "$bin" transcribe "$wav" -p "$profile" | tee "$work/transcribe-$profile.txt"
+    if contains_phrase <"$work/transcribe-$profile.txt"; then
+        pass "transcribe -p $profile recognized the recording"
+    else
+        fail "transcribe -p $profile did not contain: $phrase"
+    fi
+done
+
+python3 -c '
+import sys, wave
+with wave.open(sys.argv[1], "wb") as w:
+    w.setnchannels(1)
+    w.setsampwidth(2)
+    w.setframerate(16000)
+    w.writeframes(bytes(2 * 16000 * 3))
+' "$work/silence.wav"
+run "$bin" transcribe "$work/silence.wav" -p socket | tee "$work/transcribe-silence.txt"
+if [ -s "$work/transcribe-silence.txt" ]; then
+    fail "transcribe printed text for three seconds of silence"
+else
+    pass "transcribe prints nothing for silence"
+fi
+
+# ---------------------------------------------------------------------------
+step "diktat record (microphone test)"
+# ---------------------------------------------------------------------------
+paplay --device=diktat_mic "$wav" &
+player=$!
+run "$bin" record "$work/record.wav" --secs 3 | tee "$work/record.txt"
+wait "$player"
+if grep -F 'nearly silent' "$work/record.txt" >/dev/null; then
+    fail "record captured silence although the recording was playing"
+else
+    pass "record captured audio from the virtual microphone"
+fi
+
+# ---------------------------------------------------------------------------
+step "daemon"
+# ---------------------------------------------------------------------------
+printf '$ %s\n' "$bin run --debug --save-audio $work/audio &"
+"$bin" run --debug --save-audio "$work/audio" >"$work/daemon.out" 2>"$daemon_log" &
+daemon_pid=$!
+deadline=$((SECONDS + 60))
+until "$bin" status >/dev/null 2>&1; do
+    kill -0 "$daemon_pid" 2>/dev/null || { fail "the daemon exited during startup"; exit 1; }
+    [ "$SECONDS" -lt "$deadline" ] || { fail "the daemon did not answer within 60 s"; exit 1; }
+    sleep 0.2
+done
+run "$bin" status
+[ "$(status_field shortcuts)" = "unavailable: DISPLAY is not set" ] ||
+    fail "status says the shortcuts are '$(status_field shortcuts)' without an X server"
+
+step "dictation through the control socket (profile socket)"
+run "$bin" start socket
+[ "$(status_field state)" = recording ] || fail "state is not recording after start"
+speak
+stop_started=$(date +%s%N)
+run "$bin" stop
+stop_ms=$((($(date +%s%N) - stop_started) / 1000000))
+# Stopping waits for audio.extra_recording_ms (120 ms) and converts the
+# recording to 16 kHz. More than that delays the stop tone and the next
+# shortcut, because the daemon handles nothing else meanwhile.
+if [ "$stop_ms" -le 400 ]; then
+    pass "stop answered after $stop_ms ms"
+else
+    fail "stop took $stop_ms ms to answer, more than 400 ms"
+fi
+wait_idle
+run cat "$out"
+if [ "$(typed_lines)" -eq 1 ] && typed_by socket 1; then
+    pass "the script received the transcript of profile socket"
+else
+    fail "the script did not receive the expected transcript of profile socket"
+fi
+
+step "dictation through SIGUSR2 (default profile signal)"
+run kill -USR2 "$daemon_pid"
+deadline=$((SECONDS + 10))
+until [ "$(status_field state)" = recording ]; do
+    [ "$SECONDS" -lt "$deadline" ] || { fail "SIGUSR2 did not start a recording"; break; }
+    sleep 0.1
+done
+[ "$(status_field recording_profile)" = signal ] || fail "SIGUSR2 did not use the default profile"
+speak
+run kill -USR2 "$daemon_pid"
+sleep 0.5
+wait_idle
+run cat "$out"
+if [ "$(typed_lines)" -eq 2 ] && typed_by signal 2; then
+    pass "the script received the transcript of profile signal"
+else
+    fail "the script did not receive the expected transcript of profile signal"
+fi
+
+step "toggle, with a recording that contains no speech"
+run "$bin" toggle socket
+sleep 2
+run "$bin" toggle
+wait_idle
+if grep -F '[socket] no speech detected' "$daemon_log" >/dev/null && [ "$(typed_lines)" -eq 2 ]; then
+    pass "silence was dropped and nothing was typed"
+else
+    fail "a silent recording was not dropped"
+fi
+
+step "cancel"
+run "$bin" start signal
+paplay --device=diktat_mic "$wav" &
+player=$!
+sleep 2
+run "$bin" cancel
+wait "$player"
+wait_idle
+if [ "$(status_field state)" = idle ] && [ "$(typed_lines)" -eq 2 ]; then
+    pass "the cancelled recording was discarded"
+else
+    fail "cancel left state $(status_field state) and $(typed_lines) typed lines"
+fi
+
+step "status and saved recordings"
+run "$bin" status
+[ "$(status_field completed)" = 2 ] || fail "status counts $(status_field completed) completed dictations, expected 2"
+[ "$(status_field failed)" = 0 ] || fail "status counts $(status_field failed) failed dictations"
+run ls -l "$work/audio"
+saved=$(find "$work/audio" -name '*.wav' | wc -l)
+[ "$saved" -eq 3 ] || fail "--save-audio kept $saved recordings, expected 3 (two dictations and the silent one)"
+shared=$(find "$work/audio" -name '*.wav' -perm /077 | wc -l)
+[ "$shared" -eq 0 ] || fail "$shared saved recordings can be read by other users"
+
+step "unknown profile and second instance"
+if "$bin" start nope 2>"$work/unknown.txt"; then
+    fail "start with an unknown profile succeeded"
+else
+    run cat "$work/unknown.txt"
+    pass "an unknown profile is refused"
+fi
+if "$bin" run 2>"$work/second.txt"; then
+    fail "a second daemon started on the same socket"
+else
+    run cat "$work/second.txt"
+    pass "a second daemon is refused"
+fi
+
+step "shutdown"
+run kill -TERM "$daemon_pid"
+if wait "$daemon_pid"; then
+    pass "the daemon exited with status 0"
+else
+    fail "the daemon exited with status $?"
+fi
+daemon_pid=
+[ ! -e "$XDG_RUNTIME_DIR/diktat.sock" ] || fail "the control socket was left behind"
+
+step "daemon log"
+cat "$daemon_log"
+
+step "result"
+if [ "$failures" -ne 0 ]; then
+    echo "$failures check(s) failed"
+    exit 1
+fi
+echo "all checks passed"

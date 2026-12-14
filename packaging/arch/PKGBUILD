@@ -1,0 +1,72 @@
+# Builds diktat from the repository this file lives in:
+#
+#   cd packaging/arch && makepkg -si
+#
+# For GPU build commands and prerequisites, see README.md, "GPU builds".
+
+pkgname=diktat
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Console-only push-to-talk dictation: one global shortcut per speech-to-text model profile"
+arch=('x86_64' 'aarch64')
+license=('MIT')
+depends=('alsa-lib' 'gcc-libs' 'glibc')
+makedepends=('cargo' 'cmake')
+optdepends=(
+  'xdotool: paste or type the text into X11 windows (default output methods)'
+  'pipewire-alsa: microphone access through PipeWire'
+  'pulseaudio-alsa: microphone access through PulseAudio'
+  'vulkan-icd-loader: GPU acceleration when built with the vulkan feature'
+)
+# The native speech engine is a static library built by cmake and linked by
+# rustc; makepkg's LTO flags break that link.
+options=('!lto')
+
+: "${_features:=}"
+if [[ $_features =~ (^|[[:space:],])cuda($|[[:space:],]) ]]; then
+  makedepends+=('cuda')
+  checkdepends+=('nvidia-utils')
+fi
+_repo="$(realpath "$startdir/../..")"
+
+prepare() {
+  cd "$_repo"
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$_repo"
+  export CARGO_TARGET_DIR="$srcdir/target"
+  cargo build --release --frozen ${_features:+--features "$_features"}
+}
+
+check() {
+  cd "$_repo"
+  export CARGO_TARGET_DIR="$srcdir/target"
+  cargo test --release --frozen ${_features:+--features "$_features"}
+}
+
+package() {
+  cd "$_repo"
+  local binary="$srcdir/target/release/diktat" headers tag soname
+  # makepkg also inspects depends assignments before package() runs, when
+  # there is no binary or soname. Append only the fully resolved array.
+  local -a runtime_deps=()
+  headers=$(LC_ALL=C objdump -p "$binary") || return 1
+  while read -r tag soname; do
+    [[ $tag == NEEDED ]] || continue
+    case $soname in
+      libcudart.so.*|libcublas.so.*) runtime_deps+=("${soname%.so.*}.so=${soname#*.so.}-64") ;;
+      libcuda.so.*) runtime_deps+=('nvidia-utils') ;;
+      libnccl.so.*) runtime_deps+=('nccl') ;;
+    esac
+  done <<< "$headers"
+  depends+=("${runtime_deps[@]}")
+  install -Dm755 "$binary" "$pkgdir/usr/bin/diktat"
+  install -Dm644 contrib/diktat.service "$pkgdir/usr/lib/systemd/user/diktat.service"
+  install -Dm644 config.example.yml "$pkgdir/usr/share/doc/diktat/config.example.yml"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/diktat/README.md"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/diktat/LICENSE"
+  install -Dm644 THIRD-PARTY.md "$pkgdir/usr/share/licenses/diktat/THIRD-PARTY.md"
+  install -Dm644 -t "$pkgdir/usr/share/licenses/diktat/LICENSES" LICENSES/*
+}
