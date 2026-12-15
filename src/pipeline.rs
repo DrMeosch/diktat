@@ -1,5 +1,5 @@
 //! One recording's journey: VAD → speech-to-text → text cleanup → optional
-//! LLM post-processing → output. The stages are traits so the whole flow is
+//! LLM post-processing → optional text filter → output. The stages are traits so the whole flow is
 //! tested with fakes; the daemon plugs in the real engine, HTTP client and
 //! desktop output.
 
@@ -15,7 +15,7 @@ use crate::audio::{self, MODEL_RATE};
 use crate::config::{OutputConfig, PostProcessSpec, Profile, TextConfig};
 use crate::live::{LiveEnd, LivePlan, LiveRecording, VadParams};
 use crate::speech::{self, Pause, SpeechAudio};
-use crate::text;
+use crate::{filter, text};
 
 /// What a model is asked to do with one piece of audio.
 #[derive(Debug, Clone, PartialEq)]
@@ -400,12 +400,50 @@ where
             }
         }
 
-        // 5. Output: whatever produced the text, it reaches the window
-        // without control characters.
-        let final_text = text::output_text(&final_text, multi_line);
+        // Whatever produced the text, it reaches the window without control
+        // characters.
+        let mut final_text = text::output_text(&final_text, multi_line);
         if final_text.is_empty() {
             return Ok(Outcome::EmptyTranscript);
         }
+
+        // 5. Optional text filter; on failure the text is delivered unfiltered.
+        let mut filtered = false;
+        if let Some(spec) = &profile.output.filter {
+            // The profile's line rule, whatever became of post-processing.
+            let multi_line = profile.post_process.as_ref().is_some_and(|p| p.multi_line);
+            let filter_started = Instant::now();
+            log::debug!(
+                "job {}: filtering with `{}`: {:?}",
+                job.id,
+                spec.program(),
+                final_text
+            );
+            match filter::apply(spec, &profile.name, &final_text, multi_line) {
+                Ok(out) => {
+                    log::debug!(
+                        "job {}: filtered in {:.2}s: {:?}",
+                        job.id,
+                        filter_started.elapsed().as_secs_f32(),
+                        out
+                    );
+                    final_text = out;
+                    filtered = true;
+                }
+                Err(e) => log::warn!(
+                    "[{}] the text filter `{}` failed after {:.2}s, delivering the text \
+                     unfiltered: {e:#}",
+                    profile.name,
+                    spec.program(),
+                    filter_started.elapsed().as_secs_f32()
+                ),
+            }
+            if self.cancel.is_stale(job.generation) {
+                return Ok(Outcome::Cancelled);
+            }
+        }
+
+        // 6. Output.
         let mut out_text = final_text.clone();
         if profile.output.append_trailing_space {
             out_text.push(' ');
@@ -416,15 +454,19 @@ where
                 error: format!("{e:#}"),
             });
         }
+        let steps: Vec<&str> = [(post_processed, "post-processed"), (filtered, "filtered")]
+            .into_iter()
+            .filter_map(|(done, step)| done.then_some(step))
+            .collect();
         log::info!(
             "[{}] {} chars in {:.2}s{}",
             profile.name,
             final_text.chars().count(),
             started.elapsed().as_secs_f32(),
-            if post_processed {
-                " (post-processed)"
+            if steps.is_empty() {
+                String::new()
             } else {
-                ""
+                format!(" ({})", steps.join(", "))
             }
         );
         Ok(Outcome::Delivered {
@@ -513,7 +555,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Activation, OutputMethod};
+    use crate::config::{Activation, FilterConfig, OutputMethod};
     use anyhow::anyhow;
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -896,6 +938,120 @@ mod tests {
             );
             assert_eq!(calls.borrow().emitted[0].0, "hello world");
         }
+    }
+
+    fn sh_filter(script: &str, timeout_ms: u64) -> Option<FilterConfig> {
+        Some(FilterConfig {
+            command: vec!["sh".into(), "-c".into(), script.into()],
+            timeout_ms,
+        })
+    }
+
+    #[test]
+    fn the_filter_rewrites_the_post_processed_text_before_output() {
+        let (mut p, calls) = pipeline();
+        let mut prof = profile();
+        prof.post_process = Some(spec());
+        prof.output.append_trailing_space = true;
+        prof.output.filter = sh_filter(r#"sed "s/world/$DIKTAT_PROFILE/""#, 5_000);
+        let out = p.process(&job(&p, prof)).unwrap();
+        // What is delivered, and kept for `diktat last`, is the filtered text.
+        assert_eq!(
+            out,
+            Outcome::Delivered {
+                text: "Hello, fast.".into(),
+                raw: "hello world".into(),
+                post_processed: true
+            }
+        );
+        let c = calls.borrow();
+        // The LLM got the transcript before the filter changed it.
+        assert_eq!(c.llm, vec![("m".to_string(), "hello world".to_string())]);
+        assert_eq!(c.emitted[0].0, "Hello, fast. ");
+    }
+
+    #[test]
+    fn the_filter_gets_the_cleaned_transcript_without_post_processing() {
+        let (mut p, calls) = pipeline();
+        p.engine.text = Ok("um hello world".into());
+        p.settings.text.filler_words = vec!["um".into()];
+        let mut prof = profile();
+        prof.output.filter = sh_filter("cat; echo again", 5_000);
+        p.process(&job(&p, prof)).unwrap();
+        assert_eq!(calls.borrow().emitted[0].0, "hello world again");
+    }
+
+    #[test]
+    fn the_filtered_text_keeps_line_breaks_only_where_replies_do() {
+        let filter = sh_filter("printf 'one\\n\\ntwo\\r\\n\\033three\\n'", 5_000);
+        for (multi_line, expected) in [(false, "one two three"), (true, "one\n\ntwo\nthree")] {
+            let (mut p, calls) = pipeline();
+            let mut prof = profile();
+            prof.post_process = Some(PostProcessSpec {
+                multi_line,
+                ..spec()
+            });
+            prof.output.filter = filter.clone();
+            p.process(&job(&p, prof)).unwrap();
+            assert_eq!(calls.borrow().emitted[0].0, expected);
+        }
+        // Without post-processing the text is one line.
+        let (mut p, calls) = pipeline();
+        let mut prof = profile();
+        prof.output.filter = filter;
+        p.process(&job(&p, prof)).unwrap();
+        assert_eq!(calls.borrow().emitted[0].0, "one two three");
+    }
+
+    #[test]
+    fn a_failing_filter_delivers_the_text_unfiltered() {
+        let missing = Some(FilterConfig {
+            command: vec!["/nonexistent/diktat-filter".into()],
+            timeout_ms: 1_000,
+        });
+        let filters = [
+            sh_filter("cat >/dev/null; exit 1", 5_000),
+            sh_filter("cat >/dev/null", 5_000),
+            sh_filter("sleep 30", 200),
+            sh_filter("printf '\\377'", 5_000),
+            sh_filter("yes", 5_000),
+            missing,
+        ];
+        for filter in filters {
+            let (mut p, calls) = pipeline();
+            let mut prof = profile();
+            prof.post_process = Some(spec());
+            prof.output.filter = filter.clone();
+            let started = Instant::now();
+            let out = p.process(&job(&p, prof)).unwrap();
+            assert!(started.elapsed() < Duration::from_secs(5), "{filter:?}");
+            assert_eq!(
+                out,
+                Outcome::Delivered {
+                    text: "Hello, world.".into(),
+                    raw: "hello world".into(),
+                    post_processed: true
+                },
+                "{filter:?}"
+            );
+            assert_eq!(calls.borrow().emitted[0].0, "Hello, world.", "{filter:?}");
+        }
+    }
+
+    #[test]
+    fn a_cancel_while_the_filter_runs_types_nothing() {
+        let (mut p, calls) = pipeline();
+        let mut prof = profile();
+        prof.output.filter = sh_filter("sleep 1; cat", 5_000);
+        let j = job(&p, prof);
+        let cancel = p.cancel.clone();
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            cancel.cancel_all();
+        });
+        assert_eq!(p.process(&j).unwrap(), Outcome::Cancelled);
+        canceller.join().unwrap();
+        assert!(calls.borrow().emitted.is_empty());
     }
 
     #[test]

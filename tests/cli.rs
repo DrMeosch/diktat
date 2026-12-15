@@ -386,6 +386,58 @@ fn check_warns_about_desktop_tools_only_when_a_profile_needs_them() {
 }
 
 #[test]
+fn check_reports_each_profiles_text_filter_and_whether_it_can_run() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let filter = write(dir.path(), "filter", "#!/bin/sh\ncat\n");
+    let config = |extra: &str| {
+        let yaml = format!(
+            "{extra}models:\n  dir: {dir}\nprofiles:\n  a:\n    model: {dir}/a.gguf\n  \
+             b:\n    model: {dir}/a.gguf\n    output: {{filter: null}}\n",
+            dir = dir.path().display()
+        );
+        write(dir.path(), "config.yml", &yaml)
+    };
+    let check = |extra: &str| {
+        let o = diktat(&["-c", &config(extra), "check"]);
+        assert_succeeded(&o);
+        stdout(&o)
+    };
+    let with_filter = format!("output:\n  filter: {{command: [{filter}, --x], timeout_ms: 750}}\n");
+
+    let text = check(&with_filter);
+    let line = format!("profile a filters the text with `{filter} --x` (timeout 750 ms)");
+    assert!(text.contains(&line), "{text}");
+    // Profile b turned the filter off.
+    assert!(!text.contains("profile b filters"), "{text}");
+    assert!(
+        text.contains("warning: profile `a`: the text filter cannot run"),
+        "{text}"
+    );
+    assert!(text.contains("is not executable"), "{text}");
+    assert!(!text.contains("profile `b`"), "{text}");
+
+    std::fs::set_permissions(&filter, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let text = check(&with_filter);
+    assert!(text.contains(&line), "{text}");
+    assert!(!text.contains("cannot run"), "{text}");
+
+    // A program name is looked up on PATH.
+    let text = check("output:\n  filter: {command: [diktat-no-such-filter]}\n");
+    assert!(
+        text.contains("`diktat-no-such-filter` was not found on PATH"),
+        "{text}"
+    );
+    // So is the script of external_script.
+    let text = check("output:\n  method: external_script\n  script: /nonexistent/out\n");
+    assert!(
+        text.contains("profile `a`: output.script cannot run: `/nonexistent/out` does not exist"),
+        "{text}"
+    );
+    assert!(!text.contains("filters the text"), "{text}");
+}
+
+#[test]
 fn check_warns_about_a_key_other_users_can_read() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();

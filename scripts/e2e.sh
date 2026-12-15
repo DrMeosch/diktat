@@ -7,6 +7,7 @@
 # What is real: the binary, the model download from Hugging Face with its
 # checksum, the ALSA capture and playback path (cpal), resampling, Silero VAD,
 # the speech engine, the control socket, SIGUSR2, the external-script output,
+# the text filter that rewrites one profile's text before that output,
 # the status file and signal for status bars, the last transcript delivered
 # again after a restart of the daemon (`diktat last`), and the shutdown.
 #
@@ -33,6 +34,8 @@ repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 bin=$(realpath "${1:-$repo/target/release/diktat}")
 wav=$repo/tests/fixtures/jfk.wav
 phrase="ask not what your country can do for you" # spoken in the recording
+# The text filter of profile signal writes "land" for "country".
+filtered_phrase="ask not what your land can do for you"
 read -r model_socket model_signal <<<"${DIKTAT_E2E_MODELS:-whisper-tiny moonshine-tiny}"
 
 [ -x "$bin" ] || { echo "no diktat binary at $bin (build it with: cargo build --release)" >&2; exit 2; }
@@ -97,8 +100,9 @@ trap cleanup EXIT
 # Lowercase without punctuation, so "Ask not, what" and "ask not what" compare equal.
 normalize() { tr '[:upper:]' '[:lower:]' | tr -d '[:punct:]' | tr -s '[:space:]' ' '; }
 
-# Reads a transcript on stdin. No `grep -q`: with pipefail an early exit would look like a failure.
-contains_phrase() { normalize | grep -F "$phrase" >/dev/null; }
+# Reads a transcript on stdin and looks for $1 (default $phrase). No `grep -q`:
+# with pipefail an early exit would look like a failure.
+contains_phrase() { normalize | grep -F "${1:-$phrase}" >/dev/null; }
 
 # Field of `diktat status --json`.
 status_field() {
@@ -140,12 +144,16 @@ bar_shows() {
     pass "the status bar shows '$1' and got a signal"
 }
 
-# Did line $2 of the script's output come from profile $1 and hold the recording's words?
+# Did line $2 of the script's output come from profile $1 and hold the
+# recording's words ($3, default $phrase)?
 typed_by() {
     local line
     line=$(sed -n "${2}p" "$out")
-    [ "${line%%$'\t'*}" = "$1" ] && contains_phrase <<<"${line#*$'\t'}"
+    [ "${line%%$'\t'*}" = "$1" ] && contains_phrase "${3:-$phrase}" <<<"${line#*$'\t'}"
 }
+
+# How often the text filter ran.
+filter_runs() { [ -f "$work/filter-runs" ] && wc -l <"$work/filter-runs" || echo 0; }
 
 # ---------------------------------------------------------------------------
 step "virtual sound card (PulseAudio null sinks)"
@@ -174,7 +182,15 @@ while [ -e "$DIKTAT_E2E_HOLD" ]; do sleep 0.1; done
 printf '%s\t%s\n' "$1" "$text" >>"$DIKTAT_E2E_OUT"
 EOF
 chmod +x "$work/typed.sh"
-export DIKTAT_E2E_OUT=$out DIKTAT_E2E_HOLD=$work/hold
+cat >"$work/filter.sh" <<'EOF'
+#!/bin/sh
+# diktat's text filter: the text on stdin, the rewritten text on stdout.
+echo "$DIKTAT_PROFILE" >>"$DIKTAT_E2E_FILTER_RUNS"
+sed -e 's/country/land/gI'
+EOF
+chmod +x "$work/filter.sh"
+export DIKTAT_E2E_OUT=$out DIKTAT_E2E_HOLD=$work/hold DIKTAT_E2E_FILTER_RUNS=$work/filter-runs
+rm -f "$DIKTAT_E2E_FILTER_RUNS"
 rm -f "$DIKTAT_E2E_HOLD"
 
 # The status bar: a process named diktat-e2e-bar that notes every
@@ -204,13 +220,22 @@ profiles:
   signal:
     model: $model_signal
     language: en
+    output:
+      filter: {command: [$work/filter.sh]}
 status:
   icons: {recording: REC, transcribing: BUSY, error: ERR, idle: IDLE}
   signal_process: diktat-e2e-bar
 EOF
 run cat "$XDG_CONFIG_HOME/diktat/config.yml"
 run "$bin" --version
-run "$bin" check
+run "$bin" check | tee "$work/check.txt"
+if grep -F "profile signal filters the text with \`$work/filter.sh\`" "$work/check.txt" >/dev/null &&
+    ! grep -F 'profile socket filters' "$work/check.txt" >/dev/null &&
+    ! grep -F 'cannot run' "$work/check.txt" >/dev/null; then
+    pass "check reports the text filter of profile signal only"
+else
+    fail "check does not report the text filter of profile signal alone"
+fi
 
 # ---------------------------------------------------------------------------
 step "model download"
@@ -248,12 +273,20 @@ step "diktat transcribe (file in, text out)"
 # ---------------------------------------------------------------------------
 for profile in socket signal; do
     run "$bin" transcribe "$wav" -p "$profile" | tee "$work/transcribe-$profile.txt"
-    if contains_phrase <"$work/transcribe-$profile.txt"; then
+    expected=$phrase
+    [ "$profile" = socket ] || expected=$filtered_phrase
+    if contains_phrase "$expected" <"$work/transcribe-$profile.txt"; then
         pass "transcribe -p $profile recognized the recording"
     else
-        fail "transcribe -p $profile did not contain: $phrase"
+        fail "transcribe -p $profile did not contain: $expected"
     fi
 done
+run "$bin" transcribe "$wav" -p signal --no-filter | tee "$work/transcribe-unfiltered.txt"
+if contains_phrase <"$work/transcribe-unfiltered.txt"; then
+    pass "transcribe --no-filter left the text of profile signal unfiltered"
+else
+    fail "transcribe --no-filter did not contain: $phrase"
+fi
 
 python3 -c '
 import sys, wave
@@ -355,10 +388,16 @@ run kill -USR2 "$daemon_pid"
 sleep 0.5
 wait_idle
 run cat "$out"
-if [ "$(typed_lines)" -eq 2 ] && typed_by signal 2; then
-    pass "the script received the transcript of profile signal"
+if [ "$(typed_lines)" -eq 2 ] && typed_by signal 2 "$filtered_phrase"; then
+    pass "the script received the filtered transcript of profile signal"
 else
-    fail "the script did not receive the expected transcript of profile signal"
+    fail "the script did not receive the filtered transcript of profile signal"
+fi
+# `transcribe -p signal` ran the filter once before; profile socket has none.
+if [ "$(filter_runs)" -eq 2 ] && [ "$(sed -n 2p "$work/filter-runs")" = signal ]; then
+    pass "the text filter ran once for the dictation, with DIKTAT_PROFILE=signal"
+else
+    fail "the text filter ran $(filter_runs) times, expected 2 (transcribe and the dictation)"
 fi
 
 step "toggle, with a recording that contains no speech"
@@ -443,12 +482,14 @@ done
     fail "status says the last transcript is '$(status_field last_transcript)' after the restart"
 run "$bin" last
 run cat "$out"
-# The script gets the last dictation (profile signal) once more, as it got it then.
+# The script gets the last dictation (profile signal) once more, as it got it
+# then: filtered, without running the filter again.
 if [ "$(typed_lines)" -eq 3 ] && [ "$(sed -n 3p "$out")" = "$(sed -n 2p "$out")" ]; then
     pass "diktat last handed the same transcript to the script again"
 else
     fail "diktat last did not hand the last transcript to the script again"
 fi
+[ "$(filter_runs)" -eq 2 ] || fail "diktat last ran the text filter again ($(filter_runs) runs)"
 run "$bin" last --print | tee "$work/last.txt"
 if [ "$(cat "$work/last.txt")" = "$(sed -n 2p "$out" | cut -f2-)" ]; then
     pass "diktat last --print printed the last transcript"

@@ -379,6 +379,8 @@ pub struct OutputConfig {
     pub append_trailing_space: bool,
     /// Program for `external_script`; receives the text on stdin and the profile name as `$1`.
     pub script: Option<PathBuf>,
+    /// Program the text goes through before it is delivered; unset = none.
+    pub filter: Option<FilterConfig>,
     /// Keep the last transcript delivered for `diktat last` (global only).
     pub keep_last: bool,
 }
@@ -395,9 +397,66 @@ impl Default for OutputConfig {
             auto_submit: AutoSubmit::Off,
             append_trailing_space: false,
             script: None,
+            filter: None,
             keep_last: true,
         }
     }
+}
+
+/// A program the text goes through before it is delivered (`output.filter`):
+/// it gets the text on stdin and prints the text to deliver on stdout.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct FilterConfig {
+    /// The program and its arguments, run without a shell. The program is a
+    /// path (absolute or `~/...`) or a name looked up on `PATH`.
+    pub command: Vec<String>,
+    /// How long the program may take before the text is delivered unfiltered.
+    #[serde(default = "default_filter_timeout_ms")]
+    pub timeout_ms: u64,
+}
+
+fn default_filter_timeout_ms() -> u64 {
+    3000
+}
+
+impl FilterConfig {
+    pub fn timeout(&self) -> Duration {
+        Duration::from_millis(self.timeout_ms)
+    }
+
+    /// The program to run.
+    pub fn program(&self) -> &str {
+        self.command.first().map_or("", String::as_str)
+    }
+
+    fn validate(&self) -> Result<()> {
+        let program = self.program();
+        if program.trim().is_empty() {
+            bail!("`command` must name a program, e.g. [sed, -e, 's/teh/the/g']");
+        }
+        // A relative path would depend on the directory the daemon was started in.
+        if program.contains('/') && !program.starts_with('/') && !program.starts_with("~/") {
+            bail!(
+                "`{program}`: the program must be an absolute path, start with ~/, \
+                 or be a name looked up on PATH"
+            );
+        }
+        if self.timeout_ms == 0 {
+            bail!("`timeout_ms` must be at least 1");
+        }
+        Ok(())
+    }
+}
+
+/// A key that is set to `null` in the file reads as `Some(None)`, a key left
+/// out as `None`.
+fn present<'de, D, T>(deserializer: D) -> std::result::Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
 }
 
 /// Per-profile changes to the global `output` section.
@@ -413,6 +472,9 @@ pub struct OutputOverride {
     pub auto_submit: Option<AutoSubmit>,
     pub append_trailing_space: Option<bool>,
     pub script: Option<PathBuf>,
+    /// Replaces the global filter; `null` turns it off for the profile.
+    #[serde(deserialize_with = "present")]
+    pub filter: Option<Option<FilterConfig>>,
 }
 
 impl OutputConfig {
@@ -429,6 +491,10 @@ impl OutputConfig {
                 .append_trailing_space
                 .unwrap_or(self.append_trailing_space),
             script: o.script.clone().or_else(|| self.script.clone()),
+            filter: match &o.filter {
+                Some(filter) => filter.clone(),
+                None => self.filter.clone(),
+            },
             keep_last: self.keep_last,
         }
     }
@@ -878,6 +944,9 @@ impl Config {
         }
         self.text.validate()?;
         self.status.validate()?;
+        if let Some(filter) = &self.output.filter {
+            filter.validate().context("output.filter")?;
+        }
 
         let cancel_shortcut = match &self.hotkeys.cancel {
             Some(s) => Some(parse_shortcut(s).context("hotkeys.cancel")?),
@@ -934,7 +1003,12 @@ impl Config {
             if output.method == OutputMethod::ExternalScript && output.script.is_none() {
                 bail!("{ctx}: output method `external_script` needs `output.script`");
             }
-            let output = expand_script(output);
+            if let Some(filter) = &output.filter {
+                filter
+                    .validate()
+                    .with_context(|| format!("{ctx}: output.filter"))?;
+            }
+            let output = expand_paths(output);
 
             profiles.push(Profile {
                 name: name.clone(),
@@ -986,7 +1060,7 @@ impl Config {
             }
             None => default_status_path(env),
         };
-        let output = expand_script(self.output.clone());
+        let output = expand_paths(self.output.clone());
 
         Ok(Resolved {
             config: self,
@@ -1150,10 +1224,21 @@ pub fn default_socket_path(env: &dyn Fn(&str) -> Option<String>) -> PathBuf {
     }
 }
 
-/// `output.script` with `~/` expanded.
-fn expand_script(output: OutputConfig) -> OutputConfig {
+/// `output.script` and the program of `output.filter` with `~/` expanded.
+fn expand_paths(output: OutputConfig) -> OutputConfig {
+    let filter = output.filter.map(|mut filter| {
+        if let Some(program) = filter.command.first_mut() {
+            if program.starts_with('~') {
+                *program = expand_tilde(Path::new(program.as_str()))
+                    .to_string_lossy()
+                    .into_owned();
+            }
+        }
+        filter
+    });
     OutputConfig {
         script: output.script.as_deref().map(expand_tilde),
+        filter,
         ..output
     }
 }
@@ -1919,6 +2004,75 @@ profiles:
         let script = r.profile("b").unwrap().output.script.clone().unwrap();
         assert!(!script.starts_with("~"), "{}", script.display());
         assert!(script.ends_with("bin/handle"), "{}", script.display());
+    }
+
+    #[test]
+    fn a_profile_replaces_or_turns_off_the_global_filter() {
+        let r = resolve(
+            r#"
+output:
+  filter: {command: [~/bin/fix, --lang, de], timeout_ms: 250}
+profiles:
+  inherits: {model: x}
+  other_keys:
+    model: x
+    output: {method: direct}
+  own:
+    model: x
+    output: {filter: {command: [sed, -e, s/teh/the/g]}}
+  off:
+    model: x
+    output: {filter: null}
+"#,
+        )
+        .unwrap();
+        let filter = |name: &str| r.profile(name).unwrap().output.filter.clone();
+        let global = filter("inherits").unwrap();
+        // `~/` is the home directory, as in a shell; the arguments stay as written.
+        assert!(!global.program().starts_with('~'), "{}", global.program());
+        assert!(
+            global.program().ends_with("/bin/fix"),
+            "{}",
+            global.program()
+        );
+        assert_eq!(global.command[1..], ["--lang", "de"]);
+        assert_eq!(global.timeout(), Duration::from_millis(250));
+        assert_eq!(filter("other_keys"), Some(global));
+        // A profile's filter replaces the global one as a whole.
+        let own = filter("own").unwrap();
+        assert_eq!(own.command, ["sed", "-e", "s/teh/the/g"]);
+        assert_eq!(own.timeout_ms, default_filter_timeout_ms());
+        assert_eq!(filter("off"), None);
+        assert_eq!(resolve(MINIMAL).unwrap().profiles[0].output.filter, None);
+    }
+
+    #[test]
+    fn filter_settings_are_checked() {
+        for (yaml, expected) in [
+            ("output:\n  filter: {command: []}\n", "must name a program"),
+            (
+                "output:\n  filter: {command: [\" \"]}\n",
+                "must name a program",
+            ),
+            ("output:\n  filter: {command: [bin/fix]}\n", "absolute path"),
+            (
+                "output:\n  filter: {command: [/bin/cat], timeout_ms: 0}\n",
+                "timeout_ms",
+            ),
+            (
+                "output:\n  filter: {command: [/bin/cat], shell: true}\n",
+                "shell",
+            ),
+            ("output:\n  filter: /bin/cat\n", "filter"),
+        ] {
+            let e = error(&format!("{yaml}{MINIMAL}"));
+            assert!(e.contains(expected), "{yaml}: {e}");
+        }
+        let e = error(&format!("output:\n  filter: {{command: []}}\n{MINIMAL}"));
+        assert!(e.contains("output.filter"), "{e}");
+        // A profile's own filter is checked and named.
+        let e = error("profiles:\n  a:\n    model: x\n    output: {filter: {command: [./fix]}}\n");
+        assert!(e.contains("profile `a`: output.filter"), "{e}");
     }
 
     const PROVIDERS: &str = r#"

@@ -15,6 +15,7 @@ pub mod control;
 pub mod coordinator;
 pub mod daemon;
 pub mod engine;
+pub mod filter;
 pub mod hotkey;
 pub mod last;
 pub mod live;

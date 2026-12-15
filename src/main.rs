@@ -9,10 +9,11 @@ use clap::{Args, Parser, Subcommand};
 
 use diktat::audio::{self, Recorder, MODEL_RATE};
 use diktat::catalog::{self, Catalog, ModelRef};
-use diktat::config::{self, Config, OutputConfig, Resolved};
+use diktat::config::{self, Config, OutputConfig, OutputMethod, Resolved};
 use diktat::control::{self, LastDelivery, Request};
 use diktat::daemon::{self, RunOptions};
 use diktat::engine::{self, CustomWordsUse, Engine};
+use diktat::filter;
 use diktat::llm::HttpLlm;
 use diktat::pipeline::{CancelFlag, Job, Outcome, Pipeline, PipelineSettings, SaveAudio, TextSink};
 use diktat::EXAMPLE_CONFIG;
@@ -134,6 +135,9 @@ struct TranscribeArgs {
     /// Skip the profile's LLM post-processing
     #[arg(long)]
     no_post_process: bool,
+    /// Skip the profile's text filter (output.filter)
+    #[arg(long)]
+    no_filter: bool,
     /// Skip voice activity detection
     #[arg(long)]
     no_vad: bool,
@@ -428,6 +432,29 @@ fn check(cli: &Cli) -> Result<ExitCode> {
         if let Some(host) = p.post_process.as_ref().and_then(|pp| pp.remote_host()) {
             println!("profile {} sends transcripts to {host}", p.name);
         }
+        if let Some(f) = &p.output.filter {
+            println!(
+                "profile {} filters the text with `{}` (timeout {} ms)",
+                p.name,
+                f.command.join(" "),
+                f.timeout_ms
+            );
+            if let Err(e) = filter::find_program(Path::new(f.program())) {
+                warnings.push(format!(
+                    "profile `{}`: the text filter cannot run, so the text is delivered \
+                     unfiltered: {e:#}",
+                    p.name
+                ));
+            }
+        }
+        if let (OutputMethod::ExternalScript, Some(script)) = (p.output.method, &p.output.script) {
+            if let Err(e) = filter::find_program(script) {
+                warnings.push(format!(
+                    "profile `{}`: output.script cannot run: {e:#}",
+                    p.name
+                ));
+            }
+        }
     }
 
     let obsolete = resolved.config.hotkeys.obsolete();
@@ -688,6 +715,9 @@ fn transcribe(cli: &Cli, args: &TranscribeArgs) -> Result<()> {
     let mut profile = resolved.profiles[index].clone();
     if args.no_post_process {
         profile.post_process = None;
+    }
+    if args.no_filter {
+        profile.output.filter = None;
     }
     profile.output.append_trailing_space = false;
 
