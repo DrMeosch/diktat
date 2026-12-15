@@ -538,9 +538,9 @@ the speech-to-text tests run when `DIKTAT_TEST_MODEL` points to a model file.
 a sound card: it downloads two small models, plays the test recording into a
 PulseAudio null sink that serves as the microphone, drives the daemon through
 the control socket and `SIGUSR2`, and checks the text an external script
-receives and the warnings for a muted or silent microphone. It needs `pulseaudio`, `pactl`, `paplay`, `python3`, the ALSA
-PulseAudio plugin and network access; everything it writes stays in a temporary
-directory.
+receives and the warnings for a muted or silent microphone. It needs
+`pulseaudio`, `pactl`, `paplay`, `python3`, the ALSA PulseAudio plugin and
+network access; everything it writes stays in a temporary directory.
 
 [`scripts/pipewire-e2e.sh`](scripts/pipewire-e2e.sh) does the same for the
 microphone on PipeWire, in a private PipeWire session: through the ALSA
