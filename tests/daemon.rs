@@ -60,7 +60,7 @@ fn start_in(dir: tempfile::TempDir, models_config: &str, extra_config: &str) -> 
     std::fs::write(
         &config,
         format!(
-            "default_profile: beta\nmodels:\n  dir: {dir}\n{models_config}audio:\n  feedback:\n    enabled: false\n{extra_config}profiles:\n  alpha:\n    model: {dir}/alpha.gguf\n  beta:\n    model: {model}\n",
+            "default_profile: beta\nmodels:\n  dir: {dir}\n{models_config}audio:\n  feedback:\n    enabled: false\nstatus:\n  enabled: false\n{extra_config}profiles:\n  alpha:\n    model: {dir}/alpha.gguf\n  beta:\n    model: {model}\n",
             dir = dir.path().display(),
             model = catalog_model().id
         ),
@@ -420,7 +420,7 @@ fn saved_recordings_are_private_whatever_the_umask() {
     std::fs::write(
         &config,
         format!(
-            "models:\n  dir: {dir}\n  auto_download: false\naudio:\n  input_device: Discard all samples\n  extra_recording_ms: 0\n  feedback:\n    enabled: false\nvad:\n  enabled: false\nprofiles:\n  a:\n    model: {model}\n",
+            "models:\n  dir: {dir}\n  auto_download: false\naudio:\n  input_device: Discard all samples\n  extra_recording_ms: 0\n  feedback:\n    enabled: false\nvad:\n  enabled: false\nstatus:\n  enabled: false\nprofiles:\n  a:\n    model: {model}\n",
             dir = dir.path().display(),
             model = model.display()
         ),

@@ -178,6 +178,29 @@ diktat status [--json]
 pkill -USR2 -x diktat      # toggle the default profile, like Handy
 ```
 
+### Status bar
+
+The daemon writes the icon of its state to `$XDG_RUNTIME_DIR/diktat/status`
+(`~/.local/state/diktat/status` when that variable is not set): 🎤 while
+recording, ⏳ while a stopped recording waits, is transcribed, post-processed
+or typed, ⚠ for 3 s after an error, and nothing when idle. A recording that
+goes on wins over the transcriptions still pending. After each change diktat
+sends `SIGRTMIN+19` to your processes named `dwmblocks`, so the bar shows it
+at once. In dwmblocks' `blocks.h`:
+
+```c
+{"", "cat \"$XDG_RUNTIME_DIR\"/diktat/status 2>/dev/null", 0, 19},
+```
+
+The signal is what `pkill -RTMIN+19 -x dwmblocks` sends. Other bars work the
+same way: for i3blocks give the block `signal=19` and set
+`status.signal_process: i3blocks`; a bar that refreshes only on a timer, such
+as a polybar script module with an `interval`, reads the file and needs no
+signal (`status.signal: null`). The icons, the file, the signal and the
+process are set in the `status` section of the configuration, and
+`diktat check` shows them. A normal stop removes the file; after a crash
+(`SIGKILL`, a native crash) the last icon stays until diktat starts again.
+
 ### Output
 
 `output.method` (globally or per profile): `ctrl_v`, `ctrl_shift_v` (terminals),
@@ -365,7 +388,7 @@ transcribing a WAV file and listing devices from the command line.
 Added: profiles (a model, language, post-processing prompt and output method
 per shortcut), several models kept loaded at once, queued transcriptions, long
 dictations decoded while you speak, YAML configuration, systemd unit, `check`
-and `record`.
+and `record`, and the state as an icon for status bars such as dwmblocks.
 
 Not included:
 
@@ -457,6 +480,7 @@ no physical GPU and does not cover ROCm.
 | `engine`, `catalog` | transcribe.cpp, model cache, catalog and downloads |
 | `text`, `llm`, `output` | Clean-up, post-processing, delivery |
 | `pipeline`, `daemon`, `control` | Job flow, main loop, control socket |
+| `status` | State file and signal for status bars |
 
 ## Contributing
 

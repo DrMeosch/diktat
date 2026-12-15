@@ -378,6 +378,19 @@ fn check(cli: &Cli) -> Result<ExitCode> {
     }
     println!("default profile: {}", resolved.default_profile);
     println!("models directory: {}", resolved.models_dir.display());
+    let status = &resolved.config.status;
+    match (status.enabled, status.signal) {
+        (false, _) => println!("status file: off"),
+        (true, Some(n)) => println!(
+            "status file: {} (SIGRTMIN+{n} to {} after each change)",
+            resolved.status_file.display(),
+            status.signal_process
+        ),
+        (true, None) => println!(
+            "status file: {} (no signal)",
+            resolved.status_file.display()
+        ),
+    }
     for p in &resolved.profiles {
         if let Some(host) = p.post_process.as_ref().and_then(|pp| pp.remote_host()) {
             println!("profile {} sends transcripts to {host}", p.name);

@@ -286,6 +286,8 @@ fn tap(conn: &RustConnection, key: u8) {
 fn config(dir: &Path) -> String {
     format!(
         r#"
+status:
+  enabled: false
 audio:
   input_device: Discard all samples
   extra_recording_ms: 0

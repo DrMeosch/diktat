@@ -2,7 +2,7 @@
 //! into the coordinator, records audio, and hands recordings to a worker
 //! thread that owns the models.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
@@ -24,6 +24,7 @@ use crate::pipeline::{
     CancelFlag, Cancelled, Job, Outcome, Pipeline, PipelineSettings, PostProcessor, SaveAudio,
     SpeechDetector, TextSink, Transcriber,
 };
+use crate::status::{self, StatusBar};
 use crate::xgrab::{self, ShortcutMessage};
 
 #[derive(Debug, Clone)]
@@ -582,11 +583,14 @@ struct Daemon<M> {
     recording: Option<CurrentRecording>,
     /// The id of the last recording; its job has the same id.
     next_job: u64,
-    pending: usize,
+    /// The jobs sent to the worker and not reported back: id and
+    /// [`CancelFlag::current`] when queued.
+    pending: BTreeMap<u64, u64>,
     completed: u64,
     failed: u64,
     /// Whether shortcuts work, as `diktat status` shows it.
     shortcuts: String,
+    status_bar: StatusBar,
 }
 
 impl<M: Microphone> Daemon<M> {
@@ -598,6 +602,7 @@ impl<M: Microphone> Daemon<M> {
         jobs: Sender<WorkerMessage>,
         cancel: CancelFlag,
         engine_cancel: transcribe_cpp::CancelToken,
+        status_bar: StatusBar,
     ) -> Daemon<M> {
         let cfg = &resolved.config;
         let profiles: Vec<_> = resolved.profiles.iter().cloned().map(Arc::new).collect();
@@ -633,10 +638,11 @@ impl<M: Microphone> Daemon<M> {
             live: cfg.models.chunking.live && cfg.models.chunking.enabled && cfg.vad.enabled,
             recording: None,
             next_job: 0,
-            pending: 0,
+            pending: BTreeMap::new(),
             completed: 0,
             failed: 0,
             shortcuts: "not registered".to_string(),
+            status_bar,
             profiles,
             models,
             default_profile,
@@ -667,6 +673,7 @@ impl<M: Microphone> Daemon<M> {
         for action in self.coordinator.handle(input, Instant::now()) {
             self.perform(action);
         }
+        self.show_status();
     }
 
     fn perform(&mut self, action: Action) {
@@ -683,6 +690,7 @@ impl<M: Microphone> Daemon<M> {
                         log::error!("[{name}] cannot record: {e:#}");
                         self.coordinator.recording_failed();
                         self.feedback.play(Cue::Cancel);
+                        self.status_bar.error(Instant::now());
                     }
                 }
             }
@@ -714,15 +722,16 @@ impl<M: Microphone> Daemon<M> {
                     audio::duration_secs(samples.len(), MODEL_RATE),
                     self.models[profile].label
                 );
+                let generation = self.cancel.current();
                 let job = Job {
                     id,
                     profile: p,
                     model_path: self.models[profile].path.clone(),
                     samples,
-                    generation: self.cancel.current(),
+                    generation,
                 };
                 if self.jobs.send(WorkerMessage::Job(job)).is_ok() {
-                    self.pending += 1;
+                    self.pending.insert(id, generation);
                 } else {
                     log::error!("transcription worker is gone");
                 }
@@ -743,8 +752,8 @@ impl<M: Microphone> Daemon<M> {
                 self.feedback.play(Cue::Cancel);
             }
             Action::CancelJobs => {
-                if self.pending > 0 {
-                    log::info!("cancelling {} pending transcription(s)", self.pending);
+                if !self.pending.is_empty() {
+                    log::info!("cancelling {} pending transcription(s)", self.pending.len());
                     self.cancel.cancel_all();
                     self.engine_cancel.cancel();
                 }
@@ -830,10 +839,33 @@ impl<M: Microphone> Daemon<M> {
         {
             self.feed_live();
         }
+        // The error icon ends after its time.
+        self.show_status();
+    }
+
+    /// The state for status bars. Cancelled jobs no longer count, although
+    /// the worker reports them only when it gets to them.
+    fn bar_state(&self) -> status::State {
+        if self.coordinator.recording().is_some() {
+            status::State::Recording
+        } else if self
+            .pending
+            .values()
+            .any(|&generation| !self.cancel.is_stale(generation))
+        {
+            status::State::Transcribing
+        } else {
+            status::State::Idle
+        }
+    }
+
+    fn show_status(&mut self) {
+        let state = self.bar_state();
+        self.status_bar.show(state, Instant::now());
     }
 
     fn report(&mut self, report: JobReport) {
-        self.pending = self.pending.saturating_sub(1);
+        self.pending.remove(&report.id);
         match report.result {
             Ok(Outcome::Delivered { .. }) => self.completed += 1,
             Ok(Outcome::NoSpeech) => log::info!("[{}] no speech detected", report.profile),
@@ -847,8 +879,10 @@ impl<M: Microphone> Daemon<M> {
                 self.failed += 1;
                 log::error!("[{}] {e:#}", report.profile);
                 self.feedback.play(Cue::Cancel);
+                self.status_bar.error(Instant::now());
             }
         }
+        self.show_status();
     }
 
     fn status(&self) -> Status {
@@ -856,14 +890,14 @@ impl<M: Microphone> Daemon<M> {
         Status {
             state: if recording.is_some() {
                 "recording"
-            } else if self.pending > 0 {
+            } else if !self.pending.is_empty() {
                 "transcribing"
             } else {
                 "idle"
             }
             .to_string(),
             recording_profile: recording.map(|i| self.profiles[i].name.clone()),
-            pending_jobs: self.pending,
+            pending_jobs: self.pending.len(),
             profiles: self
                 .profiles
                 .iter()
@@ -919,7 +953,7 @@ impl<M: Microphone> Daemon<M> {
     fn state_response(&self) -> Response {
         match self.coordinator.recording() {
             Some(i) => Response::ok(format!("recording ({})", self.profiles[i].name)),
-            None if self.pending > 0 => Response::ok("transcribing"),
+            None if !self.pending.is_empty() => Response::ok("transcribing"),
             None => Response::ok("idle"),
         }
     }
@@ -1115,8 +1149,11 @@ pub fn run(resolved: Resolved, options: RunOptions) -> Result<()> {
         job_tx,
         cancel,
         engine_cancel,
+        StatusBar::new(&cfg.status, &resolved.status_file),
     );
     daemon.shortcuts = shortcut_state;
+    // Replaces what a daemon that did not stop cleanly left in the bar.
+    daemon.show_status();
 
     log::info!("ready (control socket {})", options.socket.display());
     let result = loop {
@@ -1317,6 +1354,7 @@ profiles:
             jobs,
             CancelFlag::default(),
             transcribe_cpp::CancelToken::new(),
+            StatusBar::silent(&resolved.config.status),
         );
         Rig {
             daemon,
@@ -1616,6 +1654,134 @@ profiles:
         assert_eq!(bindings, [Binding::Profile(1), Binding::Cancel]);
         let shown: Vec<String> = shortcuts.iter().map(|s| s.to_string()).collect();
         assert_eq!(shown, ["f9", "f10"]);
+    }
+
+    // -- Status bar -----------------------------------------------------------
+
+    /// `CONFIG` with icons of its own for the status bar.
+    fn bar_config(extra: &str) -> String {
+        format!(
+            "{CONFIG}status:\n  icons: {{recording: REC, transcribing: BUSY, \
+             error: ERR, idle: IDLE}}\n{extra}"
+        )
+    }
+
+    fn bar(t: &Rig) -> Option<&str> {
+        t.daemon.status_bar.shown()
+    }
+
+    fn delivered_ok() -> Result<Outcome> {
+        Ok(Outcome::Delivered {
+            text: "hi".into(),
+            raw: "hi".into(),
+            post_processed: false,
+        })
+    }
+
+    #[test]
+    fn the_bar_shows_recording_over_queued_transcriptions() {
+        let mut t = rig(&bar_config(""));
+        t.daemon.show_status();
+        assert_eq!(bar(&t), Some("IDLE"));
+        t.daemon.control(start("alpha"));
+        assert_eq!(bar(&t), Some("REC"));
+        t.daemon.control(Request::Stop);
+        assert_eq!(bar(&t), Some("BUSY"));
+        // The next recording starts while the first is transcribed.
+        t.daemon.control(start("beta"));
+        assert_eq!(bar(&t), Some("REC"));
+        t.daemon.report(report(1, delivered_ok()));
+        assert_eq!(bar(&t), Some("REC"));
+        t.daemon.control(Request::Stop);
+        assert_eq!(bar(&t), Some("BUSY"));
+        // Two jobs queued: the first done is not the end.
+        t.daemon.control(start("alpha"));
+        t.daemon.control(Request::Stop);
+        t.daemon.report(report(2, delivered_ok()));
+        assert_eq!(bar(&t), Some("BUSY"));
+        t.daemon.report(report(3, Ok(Outcome::NoSpeech)));
+        assert_eq!(bar(&t), Some("IDLE"));
+    }
+
+    #[test]
+    fn the_bar_shows_a_failure_for_a_while() {
+        let mut t = rig(&bar_config("  error_secs: 1\n"));
+        t.daemon.control(start("alpha"));
+        t.daemon.control(Request::Stop);
+        t.daemon
+            .report(report(1, Err(anyhow::anyhow!("no such model"))));
+        assert_eq!(bar(&t), Some("ERR"));
+        t.daemon.pump();
+        assert_eq!(bar(&t), Some("ERR"));
+        std::thread::sleep(Duration::from_millis(1100));
+        t.daemon.pump();
+        assert_eq!(bar(&t), Some("IDLE"));
+
+        // A microphone that cannot start fails the same way.
+        t.mic.0.borrow_mut().fail_start = true;
+        t.daemon.control(start("alpha"));
+        assert_eq!(bar(&t), Some("ERR"));
+    }
+
+    #[test]
+    fn cancel_clears_the_bar_at_once() {
+        let mut t = rig(&bar_config(""));
+        t.daemon.control(start("alpha"));
+        t.daemon.control(Request::Stop);
+        t.daemon.control(start("beta"));
+        assert_eq!(bar(&t), Some("REC"));
+        t.daemon.control(Request::Cancel);
+        // The worker reports the cancelled job only when it gets to it.
+        assert_eq!(t.daemon.status().pending_jobs, 1);
+        assert_eq!(bar(&t), Some("IDLE"));
+        // A recording after the cancel counts again.
+        t.daemon.control(start("alpha"));
+        t.daemon.control(Request::Stop);
+        assert_eq!(bar(&t), Some("BUSY"));
+        t.daemon.report(report(1, Ok(Outcome::Cancelled)));
+        assert_eq!(bar(&t), Some("BUSY"));
+        t.daemon.report(report(3, delivered_ok()));
+        assert_eq!(bar(&t), Some("IDLE"));
+    }
+
+    #[test]
+    fn a_recording_decoded_live_or_handed_over_shows_as_recording() {
+        // Handed over to a profile with another model.
+        let (t, _) = take_over("model: /models/de.gguf");
+        assert_eq!(t.daemon.bar_state(), status::State::Recording);
+        // Decoded while it goes on.
+        let mut t = rig(&format!(
+            "{}models:\n  chunking: {{enabled: true, live: true}}\n",
+            bar_config("")
+        ));
+        t.daemon.control(start("alpha"));
+        feed_due(&mut t);
+        t.daemon.pump();
+        assert!(t.mic.0.borrow().taken > 0, "audio went to the worker");
+        assert_eq!(bar(&t), Some("REC"));
+    }
+
+    #[test]
+    fn the_daemon_writes_the_bar_file_on_changes_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("status");
+        let yaml = bar_config("  signal: null\n");
+        let mut t = rig(&yaml);
+        t.daemon.status_bar = StatusBar::new(&t.resolved.config.status, &file);
+        let read = || std::fs::read_to_string(&file).unwrap();
+        t.daemon.show_status();
+        assert_eq!(read(), "IDLE\n");
+        t.daemon.control(start("alpha"));
+        assert_eq!(read(), "REC\n");
+        // An unchanged state does not touch the file.
+        std::fs::write(&file, "untouched").unwrap();
+        t.daemon.pump();
+        t.daemon.control(Request::Status);
+        assert_eq!(read(), "untouched");
+        t.daemon.control(Request::Stop);
+        assert_eq!(read(), "BUSY\n");
+        drop(t);
+        assert!(!file.exists(), "the stop removes the file");
     }
 
     // -- Recordings decoded while they go on --------------------------------
