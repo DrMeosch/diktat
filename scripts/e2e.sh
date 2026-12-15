@@ -476,7 +476,13 @@ sleep 0.5
 run "$bin" toggle socket
 sleep 2
 signals=$(bar_signals)
-run "$bin" toggle
+if run "$bin" toggle 2>"$work/toggle-silence.txt"; then
+    fail "the toggle that stopped a recording of digital silence succeeded"
+elif grep -F "error: the microphone \`Default Audio Device\` delivered only digital silence: " "$work/toggle-silence.txt" >/dev/null; then
+    pass "the toggle that stopped a recording of digital silence failed with what to check"
+else
+    fail "the toggle that stopped a recording of digital silence failed without saying why: $(cat "$work/toggle-silence.txt")"
+fi
 wait "$player"
 if grep -F "[socket] the microphone \`Default Audio Device\` delivered only digital silence" "$daemon_log" >/dev/null &&
     [ "$(status_field pending_jobs)" = 0 ] && [ "$(typed_lines)" -eq 2 ]; then

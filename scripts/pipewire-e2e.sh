@@ -507,7 +507,13 @@ step "dictation from a default source that delivers digital silence"
 run pactl set-default-source diktat_quiet.monitor
 run "$bin" start dictate
 sleep 2
-run "$bin" stop
+if run "$bin" stop 2>"$work/stop-silence.txt"; then
+    fail "stop succeeded after a recording of digital silence"
+elif grep -F "error: the microphone \`$mic\` delivered only digital silence: " "$work/stop-silence.txt" >/dev/null; then
+    pass "stop failed with what to check after a recording of digital silence"
+else
+    fail "stop failed without saying why after a recording of digital silence: $(cat "$work/stop-silence.txt")"
+fi
 if grep -F "[dictate] the microphone \`$mic\` delivered only digital silence" "$daemon_log" >/dev/null &&
     bar_awaits ERR && [ "$(status_field pending_jobs)" = 0 ] && [ "$(typed_lines)" -eq 1 ]; then
     pass "digital silence was reported as a microphone problem, not transcribed"

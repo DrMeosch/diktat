@@ -189,7 +189,9 @@ pkill -USR2 -x diktat      # toggle the default profile, like Handy
 ```
 
 When the recording cannot start (the microphone is muted, missing or busy),
-`diktat start` and `diktat toggle` print why and exit with status 1.
+`diktat start` and `diktat toggle` print why and exit with status 1. So do
+`diktat stop` and `diktat toggle` when the recording they stop holds only
+digital silence: nothing is transcribed, and they say what to check.
 
 ### Status bar
 

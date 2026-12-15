@@ -673,9 +673,9 @@ struct Daemon<M> {
     save_audio: Option<SaveAudio>,
     /// Shows the errors and warnings on the desktop.
     notifier: Notifier,
-    /// Why the last recording could not start, for the answer to the
-    /// request that started it.
-    start_error: Option<String>,
+    /// Why the recording a control request started or stopped failed, for
+    /// the answer to that request.
+    failure: Option<String>,
 }
 
 impl<M: Microphone> Daemon<M> {
@@ -737,7 +737,7 @@ impl<M: Microphone> Daemon<M> {
             desktop: None,
             save_audio: None,
             notifier: Notifier::default(),
-            start_error: None,
+            failure: None,
             profiles,
             models,
             default_profile,
@@ -786,7 +786,7 @@ impl<M: Microphone> Daemon<M> {
                         log::error!("[{name}] cannot record: {error}");
                         self.notifier
                             .notify(Notice::error(format!("Cannot record ({name})"), &error));
-                        self.start_error = Some(error);
+                        self.failure = Some(format!("cannot record: {error}"));
                         self.coordinator.recording_failed();
                         self.feedback.play(Cue::Cancel);
                         self.status_bar.error(Instant::now());
@@ -821,8 +821,9 @@ impl<M: Microphone> Daemon<M> {
                     log::warn!("[{}] {report}", p.name);
                     self.notifier.notify(Notice::error(
                         format!("The microphone records only silence ({})", p.name),
-                        report,
+                        &report,
                     ));
+                    self.failure = Some(report);
                     self.feedback.play(Cue::Cancel);
                     self.status_bar.error(Instant::now());
                     if let Some(save) = &self.save_audio {
@@ -1079,17 +1080,14 @@ impl<M: Microphone> Daemon<M> {
     fn control(&mut self, request: Request, reply: Sender<Response>) {
         let response = match request {
             Request::Toggle { profile } => match self.profile_index(profile.as_deref()) {
-                Ok(i) => self.start_response(Input::Toggle { profile: i }),
+                Ok(i) => self.answer(Input::Toggle { profile: i }),
                 Err(e) => Response::error(e),
             },
             Request::Start { profile } => match self.profile_index(profile.as_deref()) {
-                Ok(i) => self.start_response(Input::Start { profile: i }),
+                Ok(i) => self.answer(Input::Start { profile: i }),
                 Err(e) => Response::error(e),
             },
-            Request::Stop => {
-                self.input(Input::Stop);
-                self.state_response()
-            }
+            Request::Stop => self.answer(Input::Stop),
             Request::Cancel => {
                 self.input(Input::Cancel);
                 Response::ok("cancelled")
@@ -1164,13 +1162,13 @@ impl<M: Microphone> Daemon<M> {
         }
     }
 
-    /// Handle `input`, which may start a recording: the answer says why
-    /// when that failed.
-    fn start_response(&mut self, input: Input) -> Response {
-        self.start_error = None;
+    /// Handle `input`, which may start or stop a recording: the answer says
+    /// why when the recording cannot start or records only silence.
+    fn answer(&mut self, input: Input) -> Response {
+        self.failure = None;
         self.input(input);
-        match self.start_error.take() {
-            Some(error) => Response::error(format!("cannot record: {error}")),
+        match self.failure.take() {
+            Some(failure) => Response::error(failure),
             None => self.state_response(),
         }
     }
@@ -2061,8 +2059,12 @@ profiles:
         t.mic.0.borrow_mut().recorded = Some(vec![0.0; MODEL_RATE as usize * 2]);
         ask(&mut t.daemon, start("alpha"));
         let _ = sent(&t);
+        // The stop fails with what to check, like a start that cannot record.
         let r = ask(&mut t.daemon, Request::Stop);
-        assert_eq!(r, Response::ok("idle"));
+        assert_eq!(
+            r,
+            Response::error("the fake microphone delivered only digital silence")
+        );
         // Nothing to transcribe, and the worker forgets the live recording.
         let messages = sent(&t);
         assert!(
@@ -2082,13 +2084,33 @@ profiles:
             "the fake microphone delivered only digital silence"
         );
 
+        // A toggle that stops a silent recording fails alike.
+        let r = ask(&mut t.daemon, toggle("alpha"));
+        assert_eq!(r, Response::ok("recording (alpha)"));
+        let r = ask(&mut t.daemon, toggle("alpha"));
+        assert!(!r.ok, "{r:?}");
+        assert_eq!(
+            r.message,
+            "the fake microphone delivered only digital silence"
+        );
+        assert_eq!(notices(&t).len(), 1);
+
+        // A shortcut that stops one shows it on the desktop only: the next
+        // request is not answered with it.
+        t.daemon.input(Input::Toggle { profile: 0 });
+        t.daemon.input(Input::Toggle { profile: 0 });
+        assert_eq!(notices(&t).len(), 1);
+        assert_eq!(ask(&mut t.daemon, Request::Stop), Response::ok("idle"));
+
         // The next recording with sound in it is transcribed as usual.
         t.mic.0.borrow_mut().recorded = None;
+        let _ = sent(&t);
         ask(&mut t.daemon, start("alpha"));
-        ask(&mut t.daemon, Request::Stop);
+        let r = ask(&mut t.daemon, Request::Stop);
+        assert_eq!(r, Response::ok("transcribing"));
         let jobs = queued_jobs(&t);
         assert_eq!(jobs.len(), 1);
-        assert_eq!(jobs[0].id, 2);
+        assert_eq!(jobs[0].id, 4);
     }
 
     #[test]
