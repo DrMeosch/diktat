@@ -160,10 +160,11 @@ output:
   append_trailing_space: false
   script: null
   # A program the text goes through after clean-up and post-processing,
-  # before it is delivered: it gets the text on stdin (one line and a line
-  # break) and prints the text to deliver on stdout. It runs without a shell,
-  # with the profile's name in $DIKTAT_PROFILE. Its output is typed as one
-  # line, or with its line breaks under `post_process: {multi_line: true}`.
+  # before it is delivered: it gets the text on stdin (with line breaks only
+  # under `post_process: {multi_line: true}`, then a final line break) and
+  # prints the text to deliver on stdout. It runs without a shell, with the
+  # profile's name in $DIKTAT_PROFILE. Its output is typed as one line, or
+  # with its line breaks under `post_process: {multi_line: true}`.
   # When it cannot run, fails, takes longer than timeout_ms, prints nothing
   # or far more than it got, the text is delivered unfiltered. A profile's
   # `output.filter` replaces this one; `filter: null` there turns it off.
