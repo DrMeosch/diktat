@@ -28,6 +28,7 @@ env_logger = { version = "0.11", default-features = false, features = ["auto-col
 evdev = "0.13"
 hound = "3.5"
 jiff = { version = "1", default-features = false, features = ["std"] }
+libc = "0.2"
 log = "0.4"
 rustix = { version = "1", features = ["net", "process", "pipe"] }
 serde = { version = "1", features = ["derive"] }

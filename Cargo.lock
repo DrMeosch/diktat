@@ -404,6 +404,7 @@ dependencies = [
  "evdev",
  "hound",
  "jiff",
+ "libc",
  "log",
  "rustix",
  "serde",

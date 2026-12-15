@@ -160,6 +160,22 @@ output:
   append_trailing_space: false
   script: null
 
+# The state for status bars such as dwmblocks: a file holding the icon of the
+# current state, and a signal that makes the bar read it again (see the
+# README, "Status bar"). A recording that goes on beats one being transcribed.
+status:
+  enabled: true
+  file: null                # default $XDG_RUNTIME_DIR/diktat/status
+                            # (~/.local/state/diktat/status without it)
+  icons:
+    recording: "🎤"
+    transcribing: "⏳"      # also while queued, post-processed and typed
+    error: "⚠"              # a failed transcription or microphone
+    idle: ""                # empty: the block disappears
+  error_secs: 3             # how long the error icon stays
+  signal: 19                # SIGRTMIN+19 after each change; null = no signal
+  signal_process: dwmblocks # processes of yours with this name get it
+
 # Transcript cleanup.
 text:
   # Filler sounds removed from transcripts: case-insensitive whole words, also

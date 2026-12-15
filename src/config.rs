@@ -40,6 +40,7 @@ pub struct Config {
     pub output: OutputConfig,
     pub text: TextConfig,
     pub llm: LlmConfig,
+    pub status: StatusConfig,
     pub defaults: ProfileDefaults,
     pub profiles: BTreeMap<String, ProfileConfig>,
 }
@@ -543,6 +544,94 @@ fn validate_words(key: &str, list: &[String], phrases: bool) -> Result<()> {
     Ok(())
 }
 
+/// The state of the daemon for status bars such as dwmblocks: a file that
+/// holds the icon of the current state, and a signal that makes the bar
+/// read it again.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct StatusConfig {
+    pub enabled: bool,
+    /// Unset = `$XDG_RUNTIME_DIR/diktat/status`, see [`default_status_path`].
+    pub file: Option<PathBuf>,
+    pub icons: StatusIcons,
+    /// How long the error icon stays before the current state shows again.
+    pub error_secs: u64,
+    /// Real-time signal `SIGRTMIN+signal` sent to the bar after every change
+    /// of the file; unset = no signal.
+    pub signal: Option<u32>,
+    /// Name of the bar's process (as in `/proc/PID/comm`).
+    pub signal_process: String,
+}
+
+impl Default for StatusConfig {
+    fn default() -> Self {
+        StatusConfig {
+            enabled: true,
+            file: None,
+            icons: StatusIcons::default(),
+            error_secs: 3,
+            signal: Some(19),
+            signal_process: "dwmblocks".to_string(),
+        }
+    }
+}
+
+/// What the status file holds in each state.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct StatusIcons {
+    pub recording: String,
+    /// A stopped recording is transcribed, post-processed or typed, or waits for that.
+    pub transcribing: String,
+    pub error: String,
+    pub idle: String,
+}
+
+impl Default for StatusIcons {
+    fn default() -> Self {
+        StatusIcons {
+            // Single code points without a variation selector: Xft, which
+            // dwm draws text with, does not combine one with the character
+            // before it.
+            recording: "🎤".to_string(),
+            transcribing: "⏳".to_string(),
+            error: "⚠".to_string(),
+            idle: String::new(),
+        }
+    }
+}
+
+impl StatusConfig {
+    fn validate(&self) -> Result<()> {
+        let icons = &self.icons;
+        for (name, icon) in [
+            ("recording", &icons.recording),
+            ("transcribing", &icons.transcribing),
+            ("error", &icons.error),
+            ("idle", &icons.idle),
+        ] {
+            if icon.contains(char::is_control) {
+                bail!("status.icons.{name} must be one line without control characters");
+            }
+        }
+        let max = crate::status::max_signal();
+        if self.signal.is_some_and(|n| n > max) {
+            bail!("status.signal must be between 0 and {max} (SIGRTMIN+n), or null for no signal");
+        }
+        let process = &self.signal_process;
+        if process.is_empty() || process.contains('/') || process.len() > MAX_PROCESS_NAME {
+            bail!(
+                "status.signal_process must be a process name as `ps -o comm` shows it: \
+                 1 to {MAX_PROCESS_NAME} bytes, no `/`"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// The kernel keeps this many bytes of a process name (`/proc/PID/comm`).
+const MAX_PROCESS_NAME: usize = 15;
+
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields, default)]
 pub struct LlmConfig {
@@ -724,6 +813,8 @@ pub struct Resolved {
     pub models_dir: PathBuf,
     /// The built-in catalog plus `models.custom`.
     pub catalog: Catalog,
+    /// Where the state for status bars is written (`status.file`).
+    pub status_file: PathBuf,
 }
 
 impl Resolved {
@@ -767,6 +858,7 @@ impl Config {
             bail!("audio.max_recording_secs must be at least 1");
         }
         self.text.validate()?;
+        self.status.validate()?;
 
         let cancel_shortcut = match &self.hotkeys.cancel {
             Some(s) => Some(parse_shortcut(s).context("hotkeys.cancel")?),
@@ -868,6 +960,16 @@ impl Config {
             None => default_data_dir(env).join("models"),
         };
         let catalog = Catalog::embedded().with_custom(&self.models.custom)?;
+        let status_file = match &self.status.file {
+            Some(f) => {
+                let f = expand_tilde(f);
+                if !f.is_absolute() || f.file_name().is_none() {
+                    bail!("status.file must be an absolute path to a file (or start with ~/)");
+                }
+                f
+            }
+            None => default_status_path(env),
+        };
 
         Ok(Resolved {
             config: self,
@@ -876,6 +978,7 @@ impl Config {
             cancel_shortcut,
             models_dir,
             catalog,
+            status_file,
         })
     }
 
@@ -1025,6 +1128,18 @@ pub fn default_socket_path(env: &dyn Fn(&str) -> Option<String>) -> PathBuf {
         None => xdg_dir(env, "XDG_STATE_HOME", ".local/state")
             .join("diktat")
             .join("diktat.sock"),
+    }
+}
+
+/// Status file for bars: `$XDG_RUNTIME_DIR/diktat/status`, or without a
+/// runtime directory next to the control socket in
+/// `$XDG_STATE_HOME/diktat/` (`~/.local/state/...`).
+pub fn default_status_path(env: &dyn Fn(&str) -> Option<String>) -> PathBuf {
+    match env("XDG_RUNTIME_DIR").filter(|d| d.starts_with('/')) {
+        Some(dir) => PathBuf::from(dir).join("diktat").join("status"),
+        None => xdg_dir(env, "XDG_STATE_HOME", ".local/state")
+            .join("diktat")
+            .join("status"),
     }
 }
 
@@ -1238,6 +1353,78 @@ profiles:
         );
         let nothing = default_socket_path(&no_env);
         assert!(!nothing.starts_with("/tmp"), "{}", nothing.display());
+    }
+
+    #[test]
+    fn the_status_file_is_in_the_runtime_directory_or_next_to_the_socket() {
+        let env = |vars: &'static [(&'static str, &'static str)]| {
+            move |k: &str| {
+                vars.iter()
+                    .find(|(name, _)| *name == k)
+                    .map(|(_, v)| v.to_string())
+            }
+        };
+        let runtime = env(&[("XDG_RUNTIME_DIR", "/run/user/1000")]);
+        assert_eq!(
+            default_status_path(&runtime),
+            Path::new("/run/user/1000/diktat/status")
+        );
+        for vars in [
+            &[("HOME", "/home/me"), ("XDG_RUNTIME_DIR", "rel")][..],
+            &[("HOME", "/home/me")][..],
+            &[("XDG_STATE_HOME", "/state")][..],
+        ] {
+            let env = env(vars);
+            assert_eq!(
+                default_status_path(&env).parent(),
+                default_socket_path(&env).parent(),
+                "{vars:?}"
+            );
+        }
+
+        let r = Config::from_yaml(MINIMAL)
+            .unwrap()
+            .resolve_with(&runtime)
+            .unwrap();
+        assert_eq!(r.status_file, Path::new("/run/user/1000/diktat/status"));
+        let r = resolve(&format!("{MINIMAL}status: {{file: /run/bar/diktat}}\n")).unwrap();
+        assert_eq!(r.status_file, Path::new("/run/bar/diktat"));
+        let err = resolve(&format!("{MINIMAL}status: {{file: bar/diktat}}\n")).unwrap_err();
+        assert!(format!("{err:#}").contains("status.file"), "{err:#}");
+    }
+
+    #[test]
+    fn status_settings_are_checked() {
+        let status = |yaml: &str| resolve(&format!("{MINIMAL}status: {yaml}\n"));
+        let r = status("{signal: null, signal_process: i3blocks, error_secs: 0}").unwrap();
+        assert_eq!(r.config.status.signal, None);
+        assert_eq!(r.config.status.signal_process, "i3blocks");
+        let max = crate::status::max_signal();
+        assert!(max >= 15, "{max}");
+        status(&format!("{{signal: {max}}}")).unwrap();
+        status("{signal: 0}").unwrap();
+        for (yaml, key) in [
+            (format!("{{signal: {}}}", max + 1), "status.signal"),
+            ("{signal_process: ''}".to_string(), "status.signal_process"),
+            (
+                "{signal_process: /usr/bin/dwmblocks}".to_string(),
+                "status.signal_process",
+            ),
+            (
+                "{signal_process: a-sixteen-bytes!}".to_string(),
+                "status.signal_process",
+            ),
+            (
+                "{icons: {recording: \"a\\nb\"}}".to_string(),
+                "status.icons.recording",
+            ),
+            ("{colour: red}".to_string(), "colour"),
+        ] {
+            let err = status(&yaml).unwrap_err();
+            assert!(format!("{err:#}").contains(key), "{yaml}: {err:#}");
+        }
+        // The kernel keeps 15 bytes of a name.
+        status("{signal_process: fifteen-bytes!!}").unwrap();
     }
 
     #[test]

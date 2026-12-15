@@ -21,6 +21,7 @@ pub mod llm;
 pub mod output;
 pub mod pipeline;
 pub mod speech;
+pub mod status;
 pub mod text;
 pub mod xgrab;
 
@@ -59,6 +60,7 @@ mod tests {
         };
         assert_eq!(text, defaults.text);
         assert_eq!(config.defaults, defaults.defaults);
+        assert_eq!(config.status, defaults.status);
 
         let resolved = config.resolve_with(&|_| None).unwrap();
         assert_eq!(resolved.default_profile, "fast");

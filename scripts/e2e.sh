@@ -6,13 +6,14 @@
 #
 # What is real: the binary, the model download from Hugging Face with its
 # checksum, the ALSA capture and playback path (cpal), resampling, Silero VAD,
-# the speech engine, the control socket, SIGUSR2, the external-script output
-# and the shutdown.
+# the speech engine, the control socket, SIGUSR2, the external-script output,
+# the status file and signal for status bars, and the shutdown.
 #
 # What is simulated: the microphone is a PulseAudio null sink whose monitor is
 # the default recording device, and tests/fixtures/jfk.wav is played into it
 # in real time. Shortcuts are replaced by the control socket and SIGUSR2,
 # because they need an X server (`cargo test --test x11` covers them on Xvfb).
+# The status bar is a script that counts the signals it gets.
 #
 # Needs: pulseaudio, pulseaudio-utils (pactl, paplay), the ALSA PulseAudio
 # plugin (libasound2-plugins on Debian/Ubuntu, pulseaudio-alsa on Arch),
@@ -62,6 +63,7 @@ chmod 700 "$XDG_RUNTIME_DIR" "$work/audio"
 
 daemon_log=$work/daemon.log
 daemon_pid=
+bar_pid=
 failures=0
 
 step() { printf '\n=== %s\n' "$*"; }
@@ -75,6 +77,10 @@ cleanup() {
     if [ -n "$daemon_pid" ] && kill -0 "$daemon_pid" 2>/dev/null; then
         kill -TERM "$daemon_pid" 2>/dev/null || true
         wait "$daemon_pid" 2>/dev/null || true
+    fi
+    if [ -n "$bar_pid" ]; then
+        kill "$bar_pid" 2>/dev/null || true
+        wait "$bar_pid" 2>/dev/null || true
     fi
     pulseaudio --kill 2>/dev/null || true
     if [ "$status" -ne 0 ] || [ "$failures" -ne 0 ]; then
@@ -117,6 +123,22 @@ speak() {
 
 typed_lines() { [ -f "$out" ] && wc -l <"$out" || echo 0; }
 
+# What the status bar shows, and how many signals it got.
+status_file=$XDG_RUNTIME_DIR/diktat/status
+bar_text() { cat "$status_file" 2>/dev/null || echo "(no file)"; }
+bar_signals() { [ -f "$work/bar-signals" ] && wc -l <"$work/bar-signals" || echo 0; }
+
+# Does the status file hold $1, and did the bar get a signal since it had $2?
+bar_shows() {
+    local deadline=$((SECONDS + 5))
+    [ "$(bar_text)" = "$1" ] || { fail "the status file holds '$(bar_text)', expected '$1'"; return; }
+    until [ "$(bar_signals)" -gt "$2" ]; do
+        [ "$SECONDS" -lt "$deadline" ] || { fail "the bar got no signal for '$1'"; return; }
+        sleep 0.1
+    done
+    pass "the status bar shows '$1' and got a signal"
+}
+
 # Did line $2 of the script's output come from profile $1 and hold the recording's words?
 typed_by() {
     local line
@@ -145,10 +167,27 @@ step "configuration"
 cat >"$work/typed.sh" <<'EOF'
 #!/bin/sh
 # diktat's external_script: the text on stdin, the profile name as $1.
-printf '%s\t%s\n' "$1" "$(cat)" >>"$DIKTAT_E2E_OUT"
+text=$(cat)
+# Typing takes as long as the hold file exists.
+while [ -e "$DIKTAT_E2E_HOLD" ]; do sleep 0.1; done
+printf '%s\t%s\n' "$1" "$text" >>"$DIKTAT_E2E_OUT"
 EOF
 chmod +x "$work/typed.sh"
-export DIKTAT_E2E_OUT=$out
+export DIKTAT_E2E_OUT=$out DIKTAT_E2E_HOLD=$work/hold
+rm -f "$DIKTAT_E2E_HOLD"
+
+# The status bar: a process named diktat-e2e-bar that notes every
+# SIGRTMIN+19, on which dwmblocks would read the status file again. The
+# kernel names a script's process after the script when its #! line names
+# the interpreter itself (not `env`).
+mkdir -p "$work/bin"
+cat >"$work/bin/diktat-e2e-bar" <<EOF
+#!$(command -v bash)
+trap 'echo >>"$work/bar-signals"' RTMIN+19
+echo ready >"$work/bar-ready"
+while :; do sleep 1 & wait \$!; done
+EOF
+chmod +x "$work/bin/diktat-e2e-bar"
 
 cat >"$XDG_CONFIG_HOME/diktat/config.yml" <<EOF
 default_profile: signal
@@ -164,6 +203,9 @@ profiles:
   signal:
     model: $model_signal
     language: en
+status:
+  icons: {recording: REC, transcribing: BUSY, error: ERR, idle: IDLE}
+  signal_process: diktat-e2e-bar
 EOF
 run cat "$XDG_CONFIG_HOME/diktat/config.yml"
 run "$bin" --version
@@ -243,6 +285,15 @@ fi
 # ---------------------------------------------------------------------------
 step "daemon"
 # ---------------------------------------------------------------------------
+rm -f "$work/bar-signals" "$work/bar-ready"
+"$work/bin/diktat-e2e-bar" &
+bar_pid=$!
+until [ -f "$work/bar-ready" ]; do sleep 0.1; done
+# An icon left by a daemon that did not stop cleanly, in the directory it
+# created; the file has the mode of this shell's umask, not diktat's.
+mkdir -p -m 700 "$(dirname "$status_file")"
+echo REC >"$status_file"
+chmod 644 "$status_file"
 printf '$ %s\n' "$bin run --debug --save-audio $work/audio &"
 "$bin" run --debug --save-audio "$work/audio" >"$work/daemon.out" 2>"$daemon_log" &
 daemon_pid=$!
@@ -255,11 +306,18 @@ done
 run "$bin" status
 [ "$(status_field shortcuts)" = "unavailable: DISPLAY is not set" ] ||
     fail "status says the shortcuts are '$(status_field shortcuts)' without an X server"
+bar_shows IDLE 0
+modes=$(stat -c '%a' "$(dirname "$status_file")" "$status_file" | tr '\n' ' ')
+[ "$modes" = "700 600 " ] || fail "the status directory and file have modes $modes, expected 700 600"
 
 step "dictation through the control socket (profile socket)"
+signals=$(bar_signals)
 run "$bin" start socket
 [ "$(status_field state)" = recording ] || fail "state is not recording after start"
+bar_shows REC "$signals"
 speak
+signals=$(bar_signals)
+touch "$DIKTAT_E2E_HOLD"
 stop_started=$(date +%s%N)
 run "$bin" stop
 stop_ms=$((($(date +%s%N) - stop_started) / 1000000))
@@ -271,7 +329,11 @@ if [ "$stop_ms" -le 400 ]; then
 else
     fail "stop took $stop_ms ms to answer, more than 400 ms"
 fi
+bar_shows BUSY "$signals"
+signals=$(bar_signals)
+rm "$DIKTAT_E2E_HOLD"
 wait_idle
+bar_shows IDLE "$signals"
 run cat "$out"
 if [ "$(typed_lines)" -eq 1 ] && typed_by socket 1; then
     pass "the script received the transcript of profile socket"
@@ -315,6 +377,7 @@ paplay --device=diktat_mic "$wav" &
 player=$!
 sleep 2
 run "$bin" cancel
+[ "$(bar_text)" = IDLE ] || fail "the status file holds '$(bar_text)' after the cancel"
 wait "$player"
 wait_idle
 if [ "$(status_field state)" = idle ] && [ "$(typed_lines)" -eq 2 ]; then
@@ -348,6 +411,7 @@ else
 fi
 
 step "shutdown"
+signals=$(bar_signals)
 run kill -TERM "$daemon_pid"
 if wait "$daemon_pid"; then
     pass "the daemon exited with status 0"
@@ -356,6 +420,7 @@ else
 fi
 daemon_pid=
 [ ! -e "$XDG_RUNTIME_DIR/diktat.sock" ] || fail "the control socket was left behind"
+bar_shows "(no file)" "$signals"
 
 step "daemon log"
 cat "$daemon_log"
