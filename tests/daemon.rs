@@ -20,6 +20,16 @@ impl Drop for Daemon {
     }
 }
 
+/// A daemon started by hand, killed when the test ends, also when it fails.
+struct Running(Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 fn bin() -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_diktat"));
     c.env_remove("XDG_RUNTIME_DIR");
@@ -509,18 +519,20 @@ fn saved_recordings_are_private_whatever_the_umask() {
     .unwrap();
     let socket = dir.path().join("diktat.sock");
     let audio = dir.path().join("cache/audio");
-    let mut child = Command::new("sh")
-        .args(["-c", "umask 000 && exec \"$0\" \"$@\""])
-        .arg(env!("CARGO_BIN_EXE_diktat"))
-        .args(["-c", config.to_str().unwrap(), "--socket"])
-        .arg(&socket)
-        .args(["run", "--debug", "--dry-run", "--save-audio"])
-        .arg(&audio)
-        .env_remove("XDG_RUNTIME_DIR")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("start daemon");
+    let _daemon = Running(
+        Command::new("sh")
+            .args(["-c", "umask 000 && exec \"$0\" \"$@\""])
+            .arg(env!("CARGO_BIN_EXE_diktat"))
+            .args(["-c", config.to_str().unwrap(), "--socket"])
+            .arg(&socket)
+            .args(["run", "--debug", "--dry-run", "--save-audio"])
+            .arg(&audio)
+            .env_remove("XDG_RUNTIME_DIR")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("start daemon"),
+    );
     let deadline = Instant::now() + Duration::from_secs(20);
     while !socket.exists() {
         assert!(Instant::now() < deadline, "daemon did not start");
@@ -530,7 +542,8 @@ fn saved_recordings_are_private_whatever_the_umask() {
     assert_eq!(mode(&dir.path().join("cache")), 0o700);
     assert_eq!(mode(&audio), 0o700);
 
-    // ALSA's null device records silence; without ALSA nothing is recorded.
+    // ALSA's null device records digital silence, which is saved like any
+    // recording; without ALSA nothing is recorded.
     ctl(&socket, &["start"]);
     std::thread::sleep(Duration::from_millis(300));
     let recorded = status(&socket)["state"] == "recording";
@@ -550,8 +563,6 @@ fn saved_recordings_are_private_whatever_the_umask() {
         };
         assert_eq!(mode(&saved), 0o600, "{}", saved.display());
     }
-    let _ = child.kill();
-    let _ = child.wait();
 }
 
 #[test]

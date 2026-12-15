@@ -267,6 +267,22 @@ pub fn duration_secs(samples: usize, rate: u32) -> f32 {
     samples as f32 / rate.max(1) as f32
 }
 
+/// Loudest sample of a recording that is digital silence: less than one
+/// step of a 24-bit converter, so every sample a converter produced from a
+/// real microphone, even in a quiet room, is louder. Only an input that is
+/// muted, at zero volume or not connected to a microphone stays below it.
+const SILENCE_PEAK: f32 = 1.0 / (1 << 24) as f32;
+
+/// Shortest recording that is judged: the first moments of a stream may be
+/// silence while the device starts.
+const SILENCE_MIN_SAMPLES: usize = MODEL_RATE as usize / 4;
+
+/// Whether a 16 kHz recording is digital silence, which no microphone that
+/// picks up sound delivers (see [`SILENCE_PEAK`]); quiet but real audio is not.
+pub fn is_digital_silence(samples: &[f32]) -> bool {
+    samples.len() >= SILENCE_MIN_SAMPLES && samples.iter().all(|s| s.abs() < SILENCE_PEAK)
+}
+
 /// The three feedback cues.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cue {
@@ -403,6 +419,7 @@ fn list_devices(input: bool) -> Result<Vec<DeviceInfo>> {
         }
     };
     let mut out = Vec::new();
+    let mut ids = Vec::new();
     // The system default is what diktat uses unless a device is configured;
     // ALSA does not always include it in the enumeration below.
     let default = if input {
@@ -412,6 +429,7 @@ fn list_devices(input: bool) -> Result<Vec<DeviceInfo>> {
     };
     if let Some(device) = default {
         if let Ok(config) = config_of(&device) {
+            ids.extend(device.id().ok());
             out.push(DeviceInfo {
                 name: device_name(&device),
                 is_default: true,
@@ -419,7 +437,14 @@ fn list_devices(input: bool) -> Result<Vec<DeviceInfo>> {
             });
         }
     }
+    quiet_jack();
     for device in host.devices().context("cannot enumerate audio devices")? {
+        // The enumeration lists the default device again, under the
+        // description ALSA's configuration gives it.
+        let id = device.id().ok();
+        if id.as_ref().is_some_and(|id| ids.contains(id)) {
+            continue;
+        }
         let Ok(config) = config_of(&device) else {
             continue;
         };
@@ -427,6 +452,7 @@ fn list_devices(input: bool) -> Result<Vec<DeviceInfo>> {
         if out.iter().any(|d| d.name == name) {
             continue;
         }
+        ids.extend(id);
         out.push(DeviceInfo {
             name,
             is_default: false,
@@ -442,6 +468,188 @@ pub fn silence_alsa_errors() {
     let _ = alsa::Output::local_error_handler();
 }
 
+/// Listing the devices opens every ALSA device, the JACK one included, and
+/// libjack writes to stderr that no JACK server runs (five lines each time).
+/// Its messages go to the debug log instead, the first one only: the
+/// devices that fail to open are left out of the listing anyway, and a
+/// microphone that cannot be opened is reported by diktat itself.
+///
+/// The handlers are set in libjack before alsa-lib's JACK plugin loads it,
+/// which then uses the same library; without libjack there is nothing to do.
+fn quiet_jack() {
+    use std::ffi::{c_char, CStr};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Once;
+
+    static SET: Once = Once::new();
+    static REPORTED: AtomicBool = AtomicBool::new(false);
+
+    extern "C" fn message(text: *const c_char) {
+        if text.is_null() || REPORTED.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        // SAFETY: libjack passes a NUL-terminated string that lives for the call.
+        let text = unsafe { CStr::from_ptr(text) }.to_string_lossy();
+        log::debug!("JACK: {text} (further JACK messages are not shown)");
+    }
+
+    SET.call_once(|| {
+        // SAFETY: dlopen and dlsym get NUL-terminated names. The library stays
+        // loaded for the life of the process, so the functions found in it
+        // stay valid, and both take one `void (*)(const char *)` argument.
+        unsafe {
+            let library = libc::dlopen(c"libjack.so.0".as_ptr(), libc::RTLD_LAZY);
+            if library.is_null() {
+                return;
+            }
+            for setter in [c"jack_set_error_function", c"jack_set_info_function"] {
+                let function = libc::dlsym(library, setter.as_ptr());
+                if !function.is_null() {
+                    let set: extern "C" fn(extern "C" fn(*const c_char)) =
+                        std::mem::transmute(function);
+                    set(message);
+                }
+            }
+        }
+    });
+}
+
+/// The ALSA devices that record from the sound server's default source.
+const SERVER_DEFAULT_PCMS: [&str; 3] = ["default", "pipewire", "pulse"];
+
+/// Why the sound server's default source records only silence, as the
+/// server reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceSilenced {
+    Muted,
+    ZeroVolume,
+}
+
+impl SourceSilenced {
+    /// From the capture switches (on = not muted) and volumes of the source's
+    /// channels; `None` when it records.
+    fn from_mixer(switches: &[bool], volumes: &[i64], min_volume: i64) -> Option<SourceSilenced> {
+        if !switches.is_empty() && switches.iter().all(|on| !on) {
+            Some(SourceSilenced::Muted)
+        } else if !volumes.is_empty() && volumes.iter().all(|v| *v <= min_volume) {
+            Some(SourceSilenced::ZeroVolume)
+        } else {
+            None
+        }
+    }
+}
+
+/// The default source of PipeWire or PulseAudio, when it records only silence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SilencedSource {
+    /// `PipeWire`, or `the sound server` when it is reached through the
+    /// PulseAudio protocol, which PulseAudio and PipeWire (pipewire-pulse)
+    /// both serve.
+    pub server: String,
+    pub why: SourceSilenced,
+}
+
+impl std::fmt::Display for SilencedSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let server = &self.server;
+        match self.why {
+            SourceSilenced::Muted => write!(
+                f,
+                "the default source of {server} is muted; unmute it with \
+                 `wpctl set-mute @DEFAULT_AUDIO_SOURCE@ 0` or \
+                 `pactl set-source-mute @DEFAULT_SOURCE@ 0`"
+            ),
+            SourceSilenced::ZeroVolume => write!(
+                f,
+                "the volume of the default source of {server} is 0; raise it with \
+                 `wpctl set-volume @DEFAULT_AUDIO_SOURCE@ 100%` or \
+                 `pactl set-source-volume @DEFAULT_SOURCE@ 100%`"
+            ),
+        }
+    }
+}
+
+/// Whether the default source of the sound server is muted or at zero
+/// volume, as its ALSA control plugin (pipewire-alsa or the PulseAudio
+/// plugin, the ALSA `default` control on such systems) shows it. `None` when
+/// it records, or when ALSA's default control is not a sound server's.
+fn silenced_default_source() -> Option<SilencedSource> {
+    use alsa::mixer::{Mixer, SelemChannelId, SelemId};
+    let server = {
+        let ctl = alsa::Ctl::new("default", false).ok()?;
+        match ctl.card_info().ok()?.get_id().ok()? {
+            "pipewire" => "PipeWire",
+            "pulse" => "the sound server",
+            _ => return None,
+        }
+    };
+    let mixer = Mixer::new("default", false).ok()?;
+    let capture = mixer.find_selem(&SelemId::new("Capture", 0))?;
+    let channels: Vec<SelemChannelId> = SelemChannelId::all()
+        .iter()
+        .copied()
+        .filter(|c| !matches!(c, SelemChannelId::Unknown | SelemChannelId::Last))
+        .filter(|c| capture.has_capture_channel(*c))
+        .collect();
+    let switches: Vec<bool> = if capture.has_capture_switch() {
+        channels
+            .iter()
+            .filter_map(|c| capture.get_capture_switch(*c).ok())
+            .map(|on| on != 0)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let (volumes, min_volume) = if capture.has_capture_volume() {
+        let volumes = channels
+            .iter()
+            .filter_map(|c| capture.get_capture_volume(*c).ok())
+            .collect();
+        (volumes, capture.get_capture_volume_range().0)
+    } else {
+        (Vec::new(), 0)
+    };
+    let why = SourceSilenced::from_mixer(&switches, &volumes, min_volume)?;
+    Some(SilencedSource {
+        server: server.to_string(),
+        why,
+    })
+}
+
+/// [`silenced_default_source`] when `device` records from that source.
+fn silenced_source(device: &cpal::Device) -> Option<SilencedSource> {
+    let id = device.id().ok()?;
+    if !SERVER_DEFAULT_PCMS.contains(&id.id()) {
+        return None;
+    }
+    silenced_default_source()
+}
+
+/// What the microphone `wanted` (as in `audio.input_device`) is, and whether
+/// it records only silence because its source is muted or at zero volume.
+pub fn input_device(wanted: Option<&str>) -> Result<(String, Option<SilencedSource>)> {
+    let device = find_device(wanted, true)?;
+    Ok((device_name(&device), silenced_source(&device)))
+}
+
+/// What to check when the microphone `device` delivered digital silence.
+pub fn silence_report(device: &str, source: Option<&SilencedSource>) -> String {
+    match source {
+        Some(source) => {
+            format!("the microphone `{device}` delivered only digital silence: {source}")
+        }
+        None => format!(
+            "the microphone `{device}` delivered only digital silence: it is muted, at \
+             zero volume or not the microphone you speak into. Check the default source \
+             with `wpctl get-volume @DEFAULT_AUDIO_SOURCE@` or \
+             `pactl get-source-mute @DEFAULT_SOURCE@`. To change the sound server's \
+             default source, run `wpctl status` then `wpctl set-default <id>`, or \
+             `pactl set-default-source <name>`; or pick another microphone from \
+             `diktat devices` with `audio.input_device`"
+        ),
+    }
+}
+
 pub fn input_devices() -> Result<Vec<DeviceInfo>> {
     list_devices(true)
 }
@@ -450,13 +658,33 @@ pub fn output_devices() -> Result<Vec<DeviceInfo>> {
     list_devices(false)
 }
 
+/// The device name a setting asks for; `None` for the system default (no
+/// setting, an empty one or `default`).
+fn wanted_name(wanted: Option<&str>) -> Option<&str> {
+    wanted
+        .map(str::trim)
+        .filter(|w| !w.is_empty() && *w != "default")
+}
+
+/// The first of `devices` whose name contains `wanted`, ignoring case. The
+/// devices after it are not looked at (each one costs opening the device).
+fn matching<T>(
+    devices: impl IntoIterator<Item = T>,
+    mut name: impl FnMut(&T) -> String,
+    wanted: &str,
+) -> Option<T> {
+    let needle = wanted.to_lowercase();
+    devices
+        .into_iter()
+        .find(|device| name(device).to_lowercase().contains(&needle))
+}
+
+/// The device a setting names, looked up now: a device plugged in after the
+/// daemon started is found at the next recording.
 fn find_device(wanted: Option<&str>, input: bool) -> Result<cpal::Device> {
     let host = cpal::default_host();
     let kind = if input { "input" } else { "output" };
-    match wanted
-        .map(str::trim)
-        .filter(|w| !w.is_empty() && *w != "default")
-    {
+    match wanted_name(wanted) {
         None => if input {
             host.default_input_device()
         } else {
@@ -464,18 +692,20 @@ fn find_device(wanted: Option<&str>, input: bool) -> Result<cpal::Device> {
         }
         .ok_or_else(|| anyhow!("no default audio {kind} device")),
         Some(wanted) => {
-            let needle = wanted.to_lowercase();
-            for device in host.devices().context("cannot enumerate audio devices")? {
-                let usable = if input {
-                    device.default_input_config().is_ok()
-                } else {
-                    device.default_output_config().is_ok()
-                };
-                if usable && device_name(&device).to_lowercase().contains(&needle) {
-                    return Ok(device);
-                }
-            }
-            bail!("no audio {kind} device matches `{wanted}` (see `diktat devices`)")
+            quiet_jack();
+            let usable = host
+                .devices()
+                .context("cannot enumerate audio devices")?
+                .filter(|device| {
+                    if input {
+                        device.default_input_config().is_ok()
+                    } else {
+                        device.default_output_config().is_ok()
+                    }
+                });
+            matching(usable, device_name, wanted).ok_or_else(|| {
+                anyhow!("no audio {kind} device matches `{wanted}` (see `diktat devices`)")
+            })
         }
     }
 }
@@ -510,6 +740,8 @@ impl ActiveRecording {
 pub struct Recorder {
     device: Option<String>,
     active: Option<ActiveRecording>,
+    /// The device of the latest recording.
+    last: Option<cpal::Device>,
 }
 
 impl Recorder {
@@ -517,6 +749,7 @@ impl Recorder {
         Recorder {
             device,
             active: None,
+            last: None,
         }
     }
 
@@ -524,11 +757,17 @@ impl Recorder {
         self.active.is_some()
     }
 
+    /// Start recording. A microphone whose source the sound server reports
+    /// as muted or at zero volume is refused, with the way to fix it: it
+    /// would record only silence.
     pub fn start(&mut self) -> Result<()> {
         if self.active.is_some() {
             return Ok(());
         }
         let device = find_device(self.device.as_deref(), true)?;
+        if let Some(source) = silenced_source(&device) {
+            bail!("microphone `{}`: {source}", device_name(&device));
+        }
         let supported = device
             .default_input_config()
             .context("cannot query microphone configuration")?;
@@ -561,7 +800,17 @@ impl Recorder {
             recorded: Vec::with_capacity(MODEL_RATE as usize * 30),
             taken: 0,
         });
+        self.last = Some(device);
         Ok(())
+    }
+
+    /// What to check, now that the latest recording turned out to be
+    /// digital silence (see [`is_digital_silence`]).
+    pub fn silence_report(&self) -> String {
+        match &self.last {
+            Some(device) => silence_report(&device_name(device), silenced_source(device).as_ref()),
+            None => silence_report("unknown", None),
+        }
     }
 
     /// The 16 kHz mono samples captured since the previous call (or the
@@ -611,9 +860,15 @@ pub trait Microphone {
     /// Stop and return the whole recording as 16 kHz mono.
     fn stop(&mut self) -> Vec<f32>;
     fn discard(&mut self);
+    /// What to check when the latest recording was digital silence.
+    fn silence_report(&self) -> String;
 }
 
 impl Microphone for Recorder {
+    fn silence_report(&self) -> String {
+        Recorder::silence_report(self)
+    }
+
     fn start(&mut self) -> Result<()> {
         Recorder::start(self)
     }
@@ -645,6 +900,21 @@ fn once_per_stream(
     }
 }
 
+/// Convert interleaved device samples to f32 and average their channels.
+fn append_mono<T>(buf: &mut Vec<f32>, data: &[T], channels: usize)
+where
+    T: Sample,
+    f32: FromSample<T>,
+{
+    if channels <= 1 {
+        buf.extend(data.iter().map(|s| f32::from_sample(*s)));
+    } else {
+        buf.extend(data.chunks_exact(channels).map(|frame| {
+            frame.iter().map(|s| f32::from_sample(*s)).sum::<f32>() / channels as f32
+        }));
+    }
+}
+
 fn input_stream<T>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
@@ -659,13 +929,7 @@ where
         config,
         move |data: &[T], _: &cpal::InputCallbackInfo| {
             let mut buf = buffer.lock().unwrap_or_else(|e| e.into_inner());
-            if channels <= 1 {
-                buf.extend(data.iter().map(|s| f32::from_sample(*s)));
-            } else {
-                buf.extend(data.chunks_exact(channels).map(|frame| {
-                    frame.iter().map(|s| f32::from_sample(*s)).sum::<f32>() / channels as f32
-                }));
-            }
+            append_mono(&mut buf, data, channels);
         },
         once_per_stream(|err| log::warn!("microphone stream: {err}")),
         None,
@@ -1034,6 +1298,151 @@ mod tests {
         assert_eq!(peak, 1.0);
         assert!((rms - 0.6124).abs() < 1e-3);
         assert_eq!(duration_secs(8_000, 16_000), 0.5);
+    }
+
+    #[test]
+    fn only_a_recording_of_zeros_is_digital_silence() {
+        let second = MODEL_RATE as usize;
+        assert!(is_digital_silence(&vec![0.0; second]));
+        // A quiet room: microphone noise at about -85 dBFS.
+        let room: Vec<f32> = noise(second).iter().map(|s| s * 6e-5).collect();
+        assert!(!is_digital_silence(&room));
+        // One step of a 16-bit converter, once.
+        let mut click = vec![0.0; second];
+        click[second / 2] = 1.0 / 32_768.0;
+        assert!(!is_digital_silence(&click));
+        // Speech.
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let speech = read_wav_16k(&fixtures.join("jfk.wav")).unwrap();
+        assert!(!is_digital_silence(&speech));
+        // Too short to judge, or nothing at all.
+        assert!(!is_digital_silence(&vec![0.0; second / 10]));
+        assert!(!is_digital_silence(&[]));
+    }
+
+    #[test]
+    fn digital_silence_survives_resampling_as_silence_and_noise_as_noise() {
+        let zeros = resample(&vec![0.0; 48_000], 48_000, MODEL_RATE);
+        assert!(is_digital_silence(&zeros));
+        // The faintest 24-bit noise stays above the silence limit.
+        let faint: Vec<f32> = noise(48_000)
+            .iter()
+            .map(|s| s * 4.0 / 8_388_608.0)
+            .collect();
+        assert!(!is_digital_silence(&resample(&faint, 48_000, MODEL_RATE)));
+    }
+
+    #[test]
+    fn device_samples_of_every_format_and_layout_keep_their_level() {
+        // The smallest sample a converter produces, and a loud one, on the
+        // first channel of a frame whose other channel is silent.
+        fn check<T: Sample>(quiet: T, loud: T, zero: T)
+        where
+            f32: FromSample<T>,
+        {
+            let mut mono = Vec::new();
+            append_mono(&mut mono, &[quiet, loud, zero], 1);
+            assert!(
+                mono[0] != 0.0 && mono[1] > 0.4 && mono[2] == 0.0,
+                "{mono:?}"
+            );
+            let mut stereo = Vec::new();
+            append_mono(&mut stereo, &[quiet, zero, loud, zero, zero, zero], 2);
+            assert_eq!(stereo.len(), 3);
+            assert!(
+                stereo[0] != 0.0 && stereo[1] > 0.2 && stereo[2] == 0.0,
+                "{stereo:?}"
+            );
+        }
+        check::<i16>(1, i16::MAX, 0);
+        // 24-bit audio in a 32-bit container: its smallest step.
+        check::<i32>(256, i32::MAX, 0);
+        check::<f32>(1.0 / 8_388_608.0, 1.0, 0.0);
+        check::<u16>(32_769, u16::MAX, 32_768);
+    }
+
+    #[test]
+    fn a_muted_or_silent_source_is_told_apart_from_one_that_records() {
+        use SourceSilenced::*;
+        assert_eq!(
+            SourceSilenced::from_mixer(&[false, false], &[50, 50], 0),
+            Some(Muted)
+        );
+        assert_eq!(
+            SourceSilenced::from_mixer(&[true, true], &[0, 0], 0),
+            Some(ZeroVolume)
+        );
+        // Muted wins over a volume of 0.
+        assert_eq!(SourceSilenced::from_mixer(&[false], &[0], 0), Some(Muted));
+        assert_eq!(
+            SourceSilenced::from_mixer(&[true, true], &[50, 50], 0),
+            None
+        );
+        // One channel that records is enough.
+        assert_eq!(SourceSilenced::from_mixer(&[false, true], &[0, 1], 0), None);
+        // A control without switch or volume says nothing.
+        assert_eq!(SourceSilenced::from_mixer(&[], &[], 0), None);
+        assert_eq!(SourceSilenced::from_mixer(&[], &[5], 5), Some(ZeroVolume));
+    }
+
+    #[test]
+    fn silence_reports_name_the_device_the_cause_and_the_fix() {
+        let muted = SilencedSource {
+            server: "PipeWire".into(),
+            why: SourceSilenced::Muted,
+        };
+        let text = silence_report("Default Audio Device", Some(&muted));
+        assert!(text.contains("`Default Audio Device`"), "{text}");
+        assert!(
+            text.contains("PipeWire") && text.contains("muted"),
+            "{text}"
+        );
+        assert!(text.contains("set-mute @DEFAULT_AUDIO_SOURCE@ 0"), "{text}");
+        let zero = SilencedSource {
+            server: "the sound server".into(),
+            why: SourceSilenced::ZeroVolume,
+        };
+        assert!(zero.to_string().contains("set-source-volume"), "{zero}");
+        // Without word from the sound server: what to look at.
+        let text = silence_report("USB Headset", None);
+        assert!(text.contains("`USB Headset`") && text.contains("digital silence"));
+        assert!(text.contains("diktat devices") && text.contains("audio.input_device"));
+        assert!(text.contains("wpctl set-default <id>"), "{text}");
+        assert!(text.contains("pactl set-default-source <name>"), "{text}");
+    }
+
+    #[test]
+    fn a_configured_device_is_found_by_part_of_its_name_and_default_means_none() {
+        for unset in [None, Some(""), Some("  "), Some("default")] {
+            assert_eq!(wanted_name(unset), None, "{unset:?}");
+        }
+        assert_eq!(wanted_name(Some(" usb ")), Some("usb"));
+        let names = [
+            "Default Audio Device",
+            "PipeWire Sound Server",
+            "USB Headset",
+        ];
+        let find = |wanted| matching(names, |n| n.to_string(), wanted);
+        assert_eq!(find("usb"), Some("USB Headset"));
+        assert_eq!(find("PIPEWIRE"), Some("PipeWire Sound Server"));
+        assert_eq!(
+            find("Sound"),
+            Some("PipeWire Sound Server"),
+            "the first match wins"
+        );
+        assert_eq!(find("bluetooth"), None);
+        // The search stops at the first match.
+        let mut looked_at = Vec::new();
+        let found = matching(
+            names,
+            |n| {
+                looked_at.push(n.to_string());
+                n.to_string()
+            },
+            "pipewire",
+        );
+        assert_eq!(found, Some("PipeWire Sound Server"));
+        assert_eq!(looked_at.len(), 2);
     }
 
     #[test]

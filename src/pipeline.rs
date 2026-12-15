@@ -236,11 +236,12 @@ impl SaveAudio {
         })
     }
 
-    /// Write one recording to a new file, readable by its owner only. An
-    /// existing file or symbolic link of that name is left alone.
-    fn save(&self, job: &Job) -> Result<PathBuf> {
+    /// Write recording `id` of `profile` (16 kHz mono) to a new file,
+    /// readable by its owner only. An existing file or symbolic link of that
+    /// name is left alone.
+    pub fn save(&self, id: u64, profile: &str, samples: &[f32]) -> Result<PathBuf> {
         use std::os::unix::fs::OpenOptionsExt;
-        let name = format!("{}-{:04}-{}.wav", self.prefix, job.id, job.profile.name);
+        let name = format!("{}-{:04}-{}.wav", self.prefix, id, profile);
         let path = self.dir.join(name);
         let file = std::fs::OpenOptions::new()
             .write(true)
@@ -248,7 +249,7 @@ impl SaveAudio {
             .mode(0o600)
             .open(&path)
             .with_context(|| format!("cannot create {}", path.display()))?;
-        audio::write_wav_to(file, &job.samples, MODEL_RATE)
+        audio::write_wav_to(file, samples, MODEL_RATE)
             .with_context(|| format!("cannot write {}", path.display()))?;
         Ok(path)
     }
@@ -300,7 +301,7 @@ where
             rms
         );
         if let Some(save) = &self.settings.save_audio {
-            match save.save(job) {
+            match save.save(job.id, &job.profile.name, &job.samples) {
                 Ok(path) => log::debug!("job {}: saved {}", job.id, path.display()),
                 Err(e) => log::warn!("job {}: cannot save recording: {e:#}", job.id),
             }

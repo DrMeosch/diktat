@@ -9,6 +9,9 @@
 #   e2e         the release binary with real models and a simulated microphone (scripts/e2e.sh), then the
 #               speech-to-text tests with each downloaded model. Logs, recordings and transcripts are kept as the
 #               `e2e` artifact.
+#   pipewire_e2e  the release binary's microphone path on PipeWire, in a private PipeWire session: the ALSA
+#                 default device, a muted source, digital silence and a dictation (scripts/pipewire-e2e.sh). Logs,
+#                 recordings and transcripts are kept as the `pipewire-e2e` artifact.
 #   cuda        clippy and a build of every target of the `cuda` build (NVIDIA GPUs) inside NVIDIA's CUDA devel image,
 #               compile only: nothing CUDA can run without an NVIDIA GPU. The kernels are compiled for one GPU
 #               architecture (CUDA_ARCHITECTURES) to keep the job short.
@@ -257,6 +260,58 @@ jobs:
         with:
           name: e2e
           path: ${{ runner.temp }}/e2e
+          retention-days: 14
+
+  pipewire_e2e:
+    name: Microphone on PipeWire
+    if: github.repository == 'DrMeosch/diktat'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Keep the run's files outside the checkout
+        run: echo "DIKTAT_E2E_DIR=$RUNNER_TEMP/pipewire-e2e-run" >> "$GITHUB_ENV"
+      # libjack and the ALSA JACK plugin (in libasound2-plugins) are what print JACK errors on many desktops.
+      - name: Install the ALSA headers, PipeWire and libjack
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            libasound2-dev libasound2-plugins pipewire pipewire-pulse pipewire-alsa wireplumber \
+            pulseaudio-utils dbus libjack-jackd2-0
+      - name: Install the Rust toolchain
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          rustc --version
+          cargo --version
+          cmake --version | sed -n 1p
+          nproc
+      - name: Cache cargo registry
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+          key: cargo-release-${{ runner.os }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-release-${{ runner.os }}-${{ env.RUSTUP_TOOLCHAIN }}-
+      - run: cargo build --release --locked
+      - name: End-to-end run (scripts/pipewire-e2e.sh)
+        run: scripts/pipewire-e2e.sh target/release/diktat
+      # Not the models and not the sound server's sockets: only what documents the run.
+      - name: Collect logs, recordings and transcripts
+        if: always()
+        run: |
+          mkdir -p "$RUNNER_TEMP/pipewire-e2e"
+          find "$DIKTAT_E2E_DIR" -mindepth 1 -maxdepth 1 ! -name home ! -name run \
+            -exec cp -r {} "$RUNNER_TEMP/pipewire-e2e/" \;
+          cp "$DIKTAT_E2E_DIR/home/.config/diktat/config.yml" "$RUNNER_TEMP/pipewire-e2e/" 2>/dev/null || true
+      - name: Keep logs, recordings and transcripts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pipewire-e2e
+          path: ${{ runner.temp }}/pipewire-e2e
           retention-days: 14
 
   cuda:

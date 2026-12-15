@@ -651,6 +651,8 @@ struct Daemon<M> {
     /// Where `diktat last` sends what goes to the desktop; `None` in a dry
     /// run, which prints it instead.
     desktop: Option<Sender<Delivery>>,
+    /// `--save-audio`, for the recordings that never reach the worker.
+    save_audio: Option<SaveAudio>,
 }
 
 impl<M: Microphone> Daemon<M> {
@@ -710,6 +712,7 @@ impl<M: Microphone> Daemon<M> {
                 .collect(),
             output: resolved.output.clone(),
             desktop: None,
+            save_audio: None,
             profiles,
             models,
             default_profile,
@@ -774,7 +777,6 @@ impl<M: Microphone> Daemon<M> {
                     std::thread::sleep(self.extra_recording);
                 }
                 let samples = self.recorder.stop();
-                self.feedback.play(Cue::Stop);
                 let p = self.profiles[profile].clone();
                 let id = match self.recording.take() {
                     Some(recording) => recording.id,
@@ -783,6 +785,23 @@ impl<M: Microphone> Daemon<M> {
                         self.next_job
                     }
                 };
+                if audio::is_digital_silence(&samples) {
+                    // A muted or wrong input, not a quiet speaker: say what
+                    // to check instead of transcribing it to nothing.
+                    log::warn!("[{}] {}", p.name, self.recorder.silence_report());
+                    self.feedback.play(Cue::Cancel);
+                    self.status_bar.error(Instant::now());
+                    if let Some(save) = &self.save_audio {
+                        match save.save(id, &p.name, &samples) {
+                            Ok(path) => log::debug!("recording {id}: saved {}", path.display()),
+                            Err(e) => log::warn!("recording {id}: cannot save it: {e:#}"),
+                        }
+                    }
+                    // The worker forgets what it decoded of it so far.
+                    let _ = self.jobs.send(WorkerMessage::Discarded { recording: id });
+                    return;
+                }
+                self.feedback.play(Cue::Stop);
                 log::info!(
                     "[{}] recorded {:.1}s, transcribing with {}",
                     p.name,
@@ -1288,6 +1307,14 @@ pub fn run(resolved: Resolved, options: RunOptions) -> Result<()> {
     let shortcut_state = register_shortcuts(shortcuts, &tx);
     drop(tx);
 
+    // A muted microphone is refused at every recording start; say it now too.
+    match audio::input_device(cfg.audio.input_device.as_deref()) {
+        Ok((name, Some(source))) => {
+            log::warn!("microphone `{name}`: {source}; until then dictation cannot record")
+        }
+        Ok((name, None)) => log::debug!("microphone: {name}"),
+        Err(e) => log::warn!("{e:#}"),
+    }
     let mut daemon = Daemon::new(
         &resolved,
         models,
@@ -1298,6 +1325,7 @@ pub fn run(resolved: Resolved, options: RunOptions) -> Result<()> {
         StatusBar::new(&cfg.status, &resolved.status_file),
     );
     daemon.shortcuts = shortcut_state;
+    daemon.save_audio = options.save_audio.clone();
     if let Some(desktop) = desktop {
         let (delivery_tx, delivery_rx) = mpsc::channel::<Delivery>();
         std::thread::Builder::new()
@@ -1423,6 +1451,8 @@ mod tests {
         discarded: usize,
         /// How often new audio was taken.
         taken: usize,
+        /// What `stop` returns instead of a recording with sound in it.
+        recorded: Option<Vec<f32>>,
     }
 
     #[derive(Clone, Default)]
@@ -1450,13 +1480,17 @@ mod tests {
         fn stop(&mut self) -> Vec<f32> {
             let mut state = self.0.borrow_mut();
             state.recording = false;
-            vec![0.25; 1600]
+            state.recorded.clone().unwrap_or_else(|| vec![0.25; 1600])
         }
 
         fn discard(&mut self) {
             let mut state = self.0.borrow_mut();
             state.recording = false;
             state.discarded += 1;
+        }
+
+        fn silence_report(&self) -> String {
+            "the fake microphone delivered only digital silence".into()
         }
     }
 
@@ -1880,6 +1914,52 @@ profiles:
         t.mic.0.borrow_mut().fail_start = true;
         ask(&mut t.daemon, start("alpha"));
         assert_eq!(bar(&t), Some("ERR"));
+    }
+
+    #[test]
+    fn a_recording_of_digital_silence_fails_instead_of_being_transcribed() {
+        let config = format!(
+            "{}models:\n  chunking: {{enabled: true, live: true}}\n",
+            bar_config("")
+        );
+        let mut t = rig(&config);
+        t.mic.0.borrow_mut().recorded = Some(vec![0.0; MODEL_RATE as usize * 2]);
+        ask(&mut t.daemon, start("alpha"));
+        let _ = sent(&t);
+        let r = ask(&mut t.daemon, Request::Stop);
+        assert_eq!(r, Response::ok("idle"));
+        // Nothing to transcribe, and the worker forgets the live recording.
+        let messages = sent(&t);
+        assert!(
+            matches!(&messages[..], [WorkerMessage::Discarded { recording: 1 }]),
+            "{} message(s), no job expected",
+            messages.len()
+        );
+        assert_eq!(bar(&t), Some("ERR"));
+        assert_eq!(t.daemon.status().pending_jobs, 0);
+
+        // The next recording with sound in it is transcribed as usual.
+        t.mic.0.borrow_mut().recorded = None;
+        ask(&mut t.daemon, start("alpha"));
+        ask(&mut t.daemon, Request::Stop);
+        let jobs = queued_jobs(&t);
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].id, 2);
+    }
+
+    #[test]
+    fn a_quiet_recording_is_transcribed_like_any_other() {
+        let mut t = rig(&bar_config(""));
+        // Microphone noise of a quiet room, far below speech.
+        let quiet: Vec<f32> = (0..MODEL_RATE as usize * 2)
+            .map(|i| if i % 2 == 0 { 3e-5 } else { -3e-5 })
+            .collect();
+        t.mic.0.borrow_mut().recorded = Some(quiet);
+        ask(&mut t.daemon, start("alpha"));
+        let r = ask(&mut t.daemon, Request::Stop);
+        assert_eq!(r, Response::ok("transcribing"));
+        assert_eq!(queued_jobs(&t).len(), 1);
+        assert_eq!(bar(&t), Some("BUSY"));
     }
 
     #[test]

@@ -571,6 +571,32 @@ fn devices_lists_every_kind_of_device_without_any_hardware() {
     assert!(text.contains("Compute devices"), "{text}");
 }
 
+#[test]
+fn check_names_the_microphone_dictation_records_from() {
+    let dir = tempfile::tempdir().unwrap();
+    let o = diktat(&["-c", &local_model_config(dir.path(), ""), "check"]);
+    assert_succeeded(&o);
+    let text = stdout(&o);
+    // Without any sound hardware there may be no default microphone at all.
+    assert!(
+        text.contains("microphone: Default Audio Device (the system default)")
+            || text.contains("warning: microphone: no default audio input device"),
+        "{text}"
+    );
+
+    // A configured microphone that is not there is a warning, not an error.
+    let missing = "audio:\n  input_device: diktat-no-such-microphone\n";
+    let o = diktat(&["-c", &local_model_config(dir.path(), missing), "check"]);
+    assert_succeeded(&o);
+    let text = stdout(&o);
+    assert!(
+        text.contains(
+            "warning: microphone: no audio input device matches `diktat-no-such-microphone`"
+        ),
+        "{text}"
+    );
+}
+
 /// Three seconds of silence as a 16 kHz WAV file.
 fn silence(path: &Path) {
     let spec = hound::WavSpec {
