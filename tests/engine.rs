@@ -155,6 +155,7 @@ fn silent_recording_is_dropped_before_any_model_is_needed() {
             save_audio: None,
         },
         cancel: CancelFlag::default(),
+        notifier: Default::default(),
     };
     let job = Job {
         id: 1,
@@ -182,6 +183,7 @@ fn transcribes_real_speech_end_to_end() {
             save_audio: None,
         },
         cancel: CancelFlag::default(),
+        notifier: Default::default(),
     };
     let job = Job {
         id: 1,
@@ -639,6 +641,7 @@ fn transcribe_without_vad(engine: Engine, model: &Path, samples: &[f32]) -> Outc
             save_audio: None,
         },
         cancel: CancelFlag::default(),
+        notifier: Default::default(),
     };
     let job = Job {
         id: 1,

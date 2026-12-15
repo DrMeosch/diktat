@@ -14,6 +14,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use crate::audio::{self, MODEL_RATE};
 use crate::config::{OutputConfig, PostProcessSpec, Profile, TextConfig};
 use crate::live::{LiveEnd, LivePlan, LiveRecording, VadParams};
+use crate::notify::{self, Notice, Notifier};
 use crate::speech::{self, Pause, SpeechAudio};
 use crate::{filter, text};
 
@@ -273,6 +274,9 @@ pub struct Pipeline<E, P, S> {
     pub sink: S,
     pub settings: PipelineSettings,
     pub cancel: CancelFlag,
+    /// Where warnings about a dictation that went on differently than
+    /// configured go, besides the log.
+    pub notifier: Notifier,
 }
 
 impl<E, P, S> Pipeline<E, P, S>
@@ -362,7 +366,7 @@ where
         let mut final_text = raw.clone();
         if let Some(spec) = &profile.post_process {
             let llm_started = Instant::now();
-            match self.post.post_process(spec, &raw) {
+            let failed = match self.post.post_process(spec, &raw) {
                 Ok(out) => {
                     log::debug!(
                         "job {}: post-processed by `{}` in {:.2}s: {:?}",
@@ -374,27 +378,43 @@ where
                     let out = text::output_text(&out, spec.multi_line);
                     let (length, limit) = (out.chars().count(), reply_limit(&raw));
                     if out.is_empty() {
-                        log::warn!(
+                        Some(format!(
                             "post-processing with `{}` returned nothing; using the raw transcript",
                             spec.provider
-                        );
+                        ))
                     } else if length > limit {
-                        log::warn!(
+                        Some(format!(
                             "post-processing with `{}` returned {length} characters for a \
                              transcript of {}; using the raw transcript",
                             spec.provider,
                             raw.chars().count()
-                        );
+                        ))
                     } else {
                         final_text = out;
                         post_processed = true;
                         multi_line = spec.multi_line;
+                        None
                     }
                 }
-                Err(e) => log::warn!(
+                Err(e) => Some(format!(
                     "post-processing with `{}` failed, using the raw transcript: {e:#}",
                     spec.provider
-                ),
+                )),
+            };
+            if let Some(why) = failed {
+                log::warn!("{why}");
+                self.notifier.notify(Notice::warning(
+                    format!("Post-processing failed ({})", profile.name),
+                    notify::without_text(
+                        &why,
+                        &raw,
+                        &format!(
+                            "post-processing with `{}` failed, using the raw transcript; the \
+                             details are in the log",
+                            spec.provider
+                        ),
+                    ),
+                ));
             }
             if self.cancel.is_stale(job.generation) {
                 return Ok(Outcome::Cancelled);
@@ -431,13 +451,27 @@ where
                     final_text = out;
                     filtered = true;
                 }
-                Err(e) => log::warn!(
-                    "[{}] the text filter `{}` failed after {:.2}s, delivering the text \
-                     unfiltered: {e:#}",
-                    profile.name,
-                    spec.program(),
-                    filter_started.elapsed().as_secs_f32()
-                ),
+                Err(e) => {
+                    let why = format!(
+                        "the text filter `{}` failed after {:.2}s, delivering the text \
+                         unfiltered: {e:#}",
+                        spec.program(),
+                        filter_started.elapsed().as_secs_f32()
+                    );
+                    log::warn!("[{}] {why}", profile.name);
+                    self.notifier.notify(Notice::warning(
+                        format!("Text filter failed ({})", profile.name),
+                        notify::without_text(
+                            &why,
+                            &final_text,
+                            &format!(
+                                "the text filter `{}` failed, delivering the text unfiltered; \
+                                 the details are in the log",
+                                spec.program()
+                            ),
+                        ),
+                    ));
+                }
             }
             if self.cancel.is_stale(job.generation) {
                 return Ok(Outcome::Cancelled);
@@ -560,6 +594,7 @@ mod tests {
     use anyhow::anyhow;
     use std::cell::RefCell;
     use std::rc::Rc;
+    use std::sync::mpsc;
     use std::time::Duration;
 
     /// (model, sample count, pauses, language, translate, custom words,
@@ -713,8 +748,16 @@ mod tests {
                 save_audio: None,
             },
             cancel: CancelFlag::default(),
+            notifier: Notifier::default(),
         };
         (p, calls)
+    }
+
+    /// The notices `p` sends from now on.
+    fn listen(p: &mut TestPipeline) -> mpsc::Receiver<Notice> {
+        let (notifier, notices) = Notifier::channel();
+        p.notifier = notifier;
+        notices
     }
 
     fn job(p: &TestPipeline, profile: Profile) -> Job {
@@ -925,7 +968,8 @@ mod tests {
         ];
         for reply in replies {
             let (mut p, calls) = pipeline();
-            p.post.reply = reply;
+            let notices = listen(&mut p);
+            p.post.reply = reply.clone();
             let mut prof = profile();
             prof.post_process = Some(spec());
             let out = p.process(&job(&p, prof)).unwrap();
@@ -938,7 +982,42 @@ mod tests {
                 }
             );
             assert_eq!(calls.borrow().emitted[0].0, "hello world");
+            // One warning, naming the provider and that the raw text was used.
+            let notices: Vec<Notice> = notices.try_iter().collect();
+            assert_eq!(notices.len(), 1, "{reply:?}");
+            let notice = &notices[0];
+            assert_eq!(notice.level, notify::Level::Warning);
+            assert!(notice.summary.contains("Post-processing"), "{notice:?}");
+            assert!(notice.summary.contains("fast"), "{notice:?}");
+            assert!(notice.body.contains("`local`"), "{notice:?}");
+            assert!(notice.body.contains("raw transcript"), "{notice:?}");
+            assert!(!notice.body.contains("hello world"), "{notice:?}");
         }
+    }
+
+    #[test]
+    fn a_post_processing_error_that_quotes_the_transcript_is_not_notified_with_it() {
+        let (mut p, _) = pipeline();
+        let notices = listen(&mut p);
+        p.post.reply = Err("HTTP 400: cannot handle `hello world`".into());
+        let mut prof = profile();
+        prof.post_process = Some(spec());
+        p.process(&job(&p, prof)).unwrap();
+        let notice = notices.try_recv().unwrap();
+        assert!(!notice.body.contains("hello world"), "{notice:?}");
+        assert!(notice.body.contains("`local`"), "{notice:?}");
+        assert!(notice.body.contains("log"), "{notice:?}");
+    }
+
+    #[test]
+    fn a_dictation_as_configured_sends_no_notice() {
+        let (mut p, _) = pipeline();
+        let notices = listen(&mut p);
+        let mut prof = profile();
+        prof.post_process = Some(spec());
+        prof.output.filter = sh_filter("cat", 5_000);
+        p.process(&job(&p, prof)).unwrap();
+        assert!(notices.try_recv().is_err());
     }
 
     fn sh_filter(script: &str, timeout_ms: u64) -> Option<FilterConfig> {
@@ -1020,6 +1099,7 @@ mod tests {
         ];
         for filter in filters {
             let (mut p, calls) = pipeline();
+            let notices = listen(&mut p);
             let mut prof = profile();
             prof.post_process = Some(spec());
             prof.output.filter = filter.clone();
@@ -1036,6 +1116,14 @@ mod tests {
                 "{filter:?}"
             );
             assert_eq!(calls.borrow().emitted[0].0, "Hello, world.", "{filter:?}");
+            // One warning that names the filter, without the text.
+            let notices: Vec<Notice> = notices.try_iter().collect();
+            assert_eq!(notices.len(), 1, "{filter:?}");
+            let notice = &notices[0];
+            assert_eq!(notice.level, notify::Level::Warning);
+            assert!(notice.summary.contains("Text filter"), "{notice:?}");
+            assert!(notice.body.contains("unfiltered"), "{notice:?}");
+            assert!(!notice.body.contains("Hello, world."), "{notice:?}");
         }
     }
 
@@ -1158,6 +1246,7 @@ mod tests {
             sink: p.sink,
             settings: p.settings,
             cancel: p.cancel,
+            notifier: p.notifier,
         };
         assert_eq!(p.process(&j).unwrap(), Outcome::Cancelled);
         assert!(calls.borrow().emitted.is_empty());

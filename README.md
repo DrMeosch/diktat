@@ -129,9 +129,13 @@ start for you. With a bare window manager started by `startx`, put this in
 `~/.xinitrc` before the `exec` line instead of enabling the unit:
 
 ```sh
-systemctl --user import-environment DISPLAY XAUTHORITY
+systemctl --user import-environment DISPLAY XAUTHORITY DBUS_SESSION_BUS_ADDRESS
 systemctl --user start diktat
 ```
+
+`DBUS_SESSION_BUS_ADDRESS` is the session bus your notification daemon (such
+as dunst) listens on; with it the service's
+[desktop notifications](#desktop-notifications) reach your desktop.
 
 API keys for post-processing (see `api_key_env` in the configuration) go into
 `~/.config/diktat/env`, one `OPENAI_API_KEY=...` line each; make the file
@@ -153,7 +157,8 @@ only one daemon runs at a time.
 | `toggle` | Press to start, press again to stop |
 
 A rising tone means recording, a falling tone means it stopped and is being
-transcribed, a low tone means cancelled or failed. A recording without speech
+transcribed, a low tone means cancelled or failed; a failure also shows a
+[desktop notification](#desktop-notifications) that says why. A recording without speech
 types nothing. While one recording is transcribed you can already start the
 next; results are delivered in order.
 
@@ -162,7 +167,7 @@ Shortcuts are written as `ctrl+shift+space`, `super+alt+d`, `f13`, `pause`,
 so the focused application does not see them; a modifier used alone, such as
 `right_ctrl`, then no longer works as a modifier in applications. A shortcut
 that another program (often the window manager) registered first is reported in
-the log and by `diktat status`. `hotkeys.cancel` sets a shortcut that discards
+the log, in a desktop notification and by `diktat status`. `hotkeys.cancel` sets a shortcut that discards
 the current recording and pending transcriptions.
 
 Shortcuts may share keys. With `right_ctrl` for one profile and
@@ -182,6 +187,9 @@ diktat status [--json]
 diktat last [--print | --copy]  # deliver the last transcript again
 pkill -USR2 -x diktat      # toggle the default profile, like Handy
 ```
+
+When the recording cannot start (the microphone is muted, missing or busy),
+`diktat start` and `diktat toggle` print why and exit with status 1.
 
 ### Status bar
 
@@ -205,6 +213,26 @@ signal (`status.signal: null`). The icons, the file, the signal and the
 process are set in the `status` section of the configuration, and
 `diktat check` shows them. A normal stop removes the file; after a crash
 (`SIGKILL`, a native crash) the last icon stays until diktat starts again.
+
+### Desktop notifications
+
+What goes wrong while you dictate is also shown as a desktop notification,
+with the cause and the fix the log gives: a microphone that is muted, at zero
+volume, missing or records only silence, a model that is missing or fails to
+load or download, a transcription or delivery that failed, and a shortcut
+that another program registered first. Warnings say what diktat did instead:
+post-processing that failed (the raw transcript was typed) and a text filter
+that failed (the text was typed unfiltered). Notifications never contain the
+dictated text, and the same message again replaces the one on screen instead
+of adding another.
+
+diktat sends them to the desktop's notification service on the session bus
+(`org.freedesktop.Notifications`), which desktop environments run and which
+dunst, mako or xfce4-notifyd provide for a bare window manager. Without one,
+diktat logs that once and goes on. `diktat check` says whether a notification
+service answers. The `notifications` section of the configuration turns them
+off (`enabled: false`), limits them to errors (`level: error`) and sets their
+urgency and how long they stay.
 
 ### Output
 
@@ -451,6 +479,7 @@ user running the daemon can use its socket.
 | --- | --- |
 | Shortcut does nothing | `diktat status` says whether the shortcuts are registered; `diktat run --debug` logs `shortcut down`. If another program registered the shortcut first, pick another one. |
 | "DISPLAY is not set" under systemd | `systemctl --user import-environment DISPLAY XAUTHORITY`, then restart the service |
+| No desktop notifications | `diktat check` says whether a notification service answers. A bare window manager needs one, such as dunst. Under systemd started from `~/.xinitrc`, `systemctl --user import-environment DBUS_SESSION_BUS_ADDRESS`, then restart the service. `notifications.enabled: false` turns them off. |
 | Nothing is typed | `xdotool` installed? Try `--dry-run` to see whether text was recognized |
 | "the default source ... is muted" or "... is 0" | The sound server's default source is muted or at zero volume, which can happen without you noticing (a microphone mute key, a saved mixer state, a new audio route). `wpctl get-volume @DEFAULT_AUDIO_SOURCE@` or `pactl get-source-mute @DEFAULT_SOURCE@` shows it; `wpctl set-mute @DEFAULT_AUDIO_SOURCE@ 0` or `pactl set-source-mute @DEFAULT_SOURCE@ 0` unmutes it. diktat checks this at every recording start and never changes it itself. |
 | "the microphone ... delivered only digital silence" | The microphone recorded exact zeros: muted (see above, or a mute switch elsewhere) or not the one you speak into. On PipeWire or PulseAudio change the default source with `wpctl status` then `wpctl set-default <id>`, or `pactl set-default-source <name>`. `diktat devices` lists the ALSA microphones; pick one with `audio.input_device`. `diktat check` makes a short test recording. |
@@ -481,8 +510,6 @@ Not included:
 
 - GUI, tray, overlay and updater.
 - Transcript history (`diktat last` delivers only the last transcript again).
-- Desktop notifications for errors (diktat plays the error tone, shows the
-  error icon in the status bar and logs the cause).
 - A live preview of the text while you speak, and streaming models (diktat
   decodes long dictations in chunks while you speak, but types the text after
   the stop).
@@ -538,7 +565,8 @@ the speech-to-text tests run when `DIKTAT_TEST_MODEL` points to a model file.
 a sound card: it downloads two small models, plays the test recording into a
 PulseAudio null sink that serves as the microphone, drives the daemon through
 the control socket and `SIGUSR2`, and checks the text an external script
-receives and the warnings for a muted or silent microphone. It needs
+receives, the warnings for a muted or silent microphone and that a daemon
+without a notification service says so once and goes on. It needs
 `pulseaudio`, `pactl`, `paplay`, `python3`, the ALSA PulseAudio plugin and
 network access; everything it writes stays in a temporary directory.
 
@@ -546,10 +574,13 @@ network access; everything it writes stays in a temporary directory.
 microphone on PipeWire, in a private PipeWire session: through the ALSA
 default device of pipewire-alsa and of the ALSA PulseAudio plugin it records
 the test recording, refuses a muted source or one at volume 0, warns about a
-source that delivers digital silence, and dictates through the daemon. It
-needs `pipewire`, `wireplumber`, `pipewire-pulse`, `pipewire-alsa`, `pactl`,
-`paplay`, `dbus-daemon`, the ALSA PulseAudio and JACK plugins, `libjack` and
-network access.
+source that delivers digital silence, and dictates through the daemon. A
+small notification service on the private session bus checks that these
+errors reach the desktop, replace each other when they repeat and never
+carry the dictated text. It needs `pipewire`, `wireplumber`,
+`pipewire-pulse`, `pipewire-alsa`, `pactl`, `paplay`, `dbus-daemon`, the ALSA
+PulseAudio and JACK plugins, `libjack`, PyGObject (`python3-gi`) and network
+access.
 
 [`scripts/vulkan-e2e.sh`](scripts/vulkan-e2e.sh) downloads the models and
 compares Vulkan transcription with a CPU reference. To run it without a GPU,
@@ -576,6 +607,7 @@ no physical GPU and does not cover ROCm.
 | `text`, `llm`, `filter`, `output` | Clean-up, post-processing, text filter, delivery |
 | `pipeline`, `daemon`, `control` | Job flow, main loop, control socket |
 | `status` | State file and signal for status bars |
+| `notify` | Desktop notifications of errors and warnings |
 
 ## Contributing
 

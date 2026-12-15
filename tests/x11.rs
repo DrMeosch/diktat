@@ -151,6 +151,8 @@ impl Daemon {
             .env("HOME", dir.path())
             .env_remove("XDG_RUNTIME_DIR")
             .env_remove("JOURNAL_STREAM")
+            // Desktop notifications stay off the user's desktop.
+            .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent/bus")
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()

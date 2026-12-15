@@ -41,6 +41,7 @@ pub struct Config {
     pub text: TextConfig,
     pub llm: LlmConfig,
     pub status: StatusConfig,
+    pub notifications: NotificationsConfig,
     pub defaults: ProfileDefaults,
     pub profiles: BTreeMap<String, ProfileConfig>,
 }
@@ -702,6 +703,68 @@ impl StatusConfig {
 /// The kernel keeps this many bytes of a process name (`/proc/PID/comm`).
 const MAX_PROCESS_NAME: usize = 15;
 
+/// Desktop notifications for errors and warnings, through the freedesktop
+/// notification service on the session bus.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct NotificationsConfig {
+    pub enabled: bool,
+    /// The least severe notices shown.
+    pub level: NotifyLevel,
+    pub urgency: NotifyUrgency,
+    /// How long a notification stays on screen; unset = the notification
+    /// service's default, 0 = until it is dismissed.
+    pub timeout_ms: Option<u32>,
+}
+
+impl Default for NotificationsConfig {
+    fn default() -> Self {
+        NotificationsConfig {
+            enabled: true,
+            level: NotifyLevel::Warning,
+            urgency: NotifyUrgency::Normal,
+            timeout_ms: None,
+        }
+    }
+}
+
+impl NotificationsConfig {
+    fn validate(&self) -> Result<()> {
+        if self.timeout_ms.is_some_and(|ms| i32::try_from(ms).is_err()) {
+            bail!(
+                "notifications.timeout_ms must be at most {}, or null for the notification \
+                 service's default",
+                i32::MAX
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Which notices become notifications.
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum NotifyLevel {
+    /// Errors only: dictation failed or cannot work.
+    Error,
+    /// Errors, and warnings: a dictation that went on differently than
+    /// configured (the raw transcript instead of the LLM's, the text
+    /// unfiltered), and what the daemon finds at its start (a muted
+    /// microphone, a missing model).
+    #[default]
+    Warning,
+}
+
+/// The urgency the notification service gets (it decides what that means).
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum NotifyUrgency {
+    Low,
+    #[default]
+    Normal,
+    Critical,
+}
+
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields, default)]
 pub struct LlmConfig {
@@ -944,6 +1007,7 @@ impl Config {
         }
         self.text.validate()?;
         self.status.validate()?;
+        self.notifications.validate()?;
         if let Some(filter) = &self.output.filter {
             filter.validate().context("output.filter")?;
         }
@@ -1602,6 +1666,43 @@ profiles:
         }
         // The kernel keeps 15 bytes of a name.
         status("{signal_process: fifteen-bytes!!}").unwrap();
+    }
+
+    #[test]
+    fn notification_settings_are_checked() {
+        let notifications = |yaml: &str| resolve(&format!("{MINIMAL}notifications: {yaml}\n"));
+        let r = notifications("{enabled: false, level: error, urgency: critical, timeout_ms: 0}")
+            .unwrap();
+        let n = &r.config.notifications;
+        assert!(!n.enabled);
+        assert_eq!(n.level, NotifyLevel::Error);
+        assert_eq!(n.urgency, NotifyUrgency::Critical);
+        assert_eq!(n.timeout_ms, Some(0));
+        let r = notifications("{enabled: true, level: warning, urgency: low, timeout_ms: null}")
+            .unwrap();
+        let n = &r.config.notifications;
+        assert!(n.enabled);
+        assert_eq!(n.level, NotifyLevel::Warning);
+        assert_eq!(n.urgency, NotifyUrgency::Low);
+        assert_eq!(n.timeout_ms, None);
+        notifications(&format!("{{timeout_ms: {}}}", i32::MAX)).unwrap();
+        for (yaml, key) in [
+            (
+                format!("{{timeout_ms: {}}}", i64::from(i32::MAX) + 1),
+                "notifications.timeout_ms",
+            ),
+            ("{timeout_ms: -1}".to_string(), "timeout_ms"),
+            ("{level: info}".to_string(), "info"),
+            ("{urgency: high}".to_string(), "high"),
+            ("{sound: true}".to_string(), "sound"),
+        ] {
+            let err = notifications(&yaml).unwrap_err();
+            assert!(format!("{err:#}").contains(key), "{yaml}: {err:#}");
+        }
+        // Global only: a profile cannot have its own.
+        let err = resolve("profiles:\n  a:\n    model: x\n    notifications: {enabled: false}\n")
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("notifications"), "{err:#}");
     }
 
     #[test]

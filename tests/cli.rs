@@ -16,9 +16,14 @@ fn command(args: &[&str]) -> Command {
         // Keep the user's real configuration and data out of the tests.
         .env("XDG_CONFIG_HOME", "/nonexistent/config")
         .env("XDG_DATA_HOME", "/nonexistent/data")
-        .env_remove("XDG_RUNTIME_DIR");
+        .env_remove("XDG_RUNTIME_DIR")
+        // Nor do desktop notifications reach the user's desktop.
+        .env("DBUS_SESSION_BUS_ADDRESS", NO_BUS);
     c
 }
+
+/// A session bus that is not there.
+const NO_BUS: &str = "unix:path=/nonexistent/bus";
 
 fn diktat(args: &[&str]) -> Output {
     command(args).output().expect("run diktat")
@@ -126,6 +131,42 @@ fn example_config_passes_check() {
     assert!(text.contains("default profile: fast"), "{text}");
     // Nothing is downloaded in the test environment, and check says so.
     assert!(text.contains("not downloaded"), "{text}");
+}
+
+#[test]
+fn check_shows_the_notification_settings_and_whether_they_can_be_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let (model, _) = any_model();
+    let profiles = format!("profiles:\n  a:\n    model: {model}\n");
+    let on = write(dir.path(), "on.yml", &profiles);
+    let o = diktat(&["-c", &on, "check"]);
+    assert_succeeded(&o);
+    let text = stdout(&o);
+    let line = text
+        .lines()
+        .find(|l| l.starts_with("desktop notifications:"))
+        .unwrap_or_else(|| panic!("no notification line in:\n{text}"));
+    assert!(line.contains("no notification service answers"), "{line}");
+    // Without a session bus it says how to pass one to the service.
+    let warning = text
+        .lines()
+        .find(|l| l.starts_with("warning: desktop notifications"))
+        .unwrap_or_else(|| panic!("no notification warning in:\n{text}"));
+    assert!(
+        warning.contains("import-environment DBUS_SESSION_BUS_ADDRESS"),
+        "{warning}"
+    );
+
+    let off = write(
+        dir.path(),
+        "off.yml",
+        &format!("notifications:\n  enabled: false\n{profiles}"),
+    );
+    let o = diktat(&["-c", &off, "check"]);
+    assert_succeeded(&o);
+    let text = stdout(&o);
+    assert!(text.contains("desktop notifications: off"), "{text}");
+    assert!(!text.contains("warning: desktop notifications"), "{text}");
 }
 
 #[test]

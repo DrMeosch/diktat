@@ -32,9 +32,14 @@ impl Drop for Running {
 
 fn bin() -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_diktat"));
-    c.env_remove("XDG_RUNTIME_DIR");
+    c.env_remove("XDG_RUNTIME_DIR")
+        // Desktop notifications stay off the user's desktop.
+        .env("DBUS_SESSION_BUS_ADDRESS", NO_BUS);
     c
 }
+
+/// A session bus that is not there.
+const NO_BUS: &str = "unix:path=/nonexistent/bus";
 
 /// A speech model of the shipped catalog. The tests need a real one, but not
 /// any particular one, so nothing here names a model.
@@ -190,15 +195,18 @@ fn control_commands_are_answered() {
     );
     assert!(text(&o.stderr).contains("alpha, beta"));
 
-    // Without a microphone the recording cannot start and the daemon stays
-    // idle; with one it records. Either way it answers and stays usable.
+    // Without a microphone the recording cannot start: the answer says why
+    // and fails, and the daemon stays idle. With one it records. Either way
+    // it answers and stays usable.
     let o = ctl(&d.socket, &["toggle"]);
-    assert!(o.status.success(), "{}", text(&o.stderr));
-    let answer = text(&o.stdout);
-    assert!(
-        answer.contains("idle") || answer.contains("recording (beta)"),
-        "{answer}"
-    );
+    if o.status.success() {
+        let answer = text(&o.stdout);
+        assert!(answer.contains("recording (beta)"), "{answer}");
+    } else {
+        let error = text(&o.stderr);
+        assert!(error.contains("error: cannot record: "), "{error}");
+        assert_eq!(status(&d.socket)["state"], "idle");
+    }
 
     let o = ctl(&d.socket, &["cancel"]);
     assert!(o.status.success());
@@ -528,6 +536,7 @@ fn saved_recordings_are_private_whatever_the_umask() {
             .args(["run", "--debug", "--dry-run", "--save-audio"])
             .arg(&audio)
             .env_remove("XDG_RUNTIME_DIR")
+            .env("DBUS_SESSION_BUS_ADDRESS", NO_BUS)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()

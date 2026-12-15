@@ -9,12 +9,16 @@ use clap::{Args, Parser, Subcommand};
 
 use diktat::audio::{self, Recorder, MODEL_RATE};
 use diktat::catalog::{self, Catalog, ModelRef};
-use diktat::config::{self, Config, OutputConfig, OutputMethod, Resolved};
+use diktat::config::{
+    self, Config, NotificationsConfig, NotifyLevel, NotifyUrgency, OutputConfig, OutputMethod,
+    Resolved,
+};
 use diktat::control::{self, LastDelivery, Request};
 use diktat::daemon::{self, RunOptions};
 use diktat::engine::{self, CustomWordsUse, Engine};
 use diktat::filter;
 use diktat::llm::HttpLlm;
+use diktat::notify::{SessionBus, SESSION_BUS_HINT};
 use diktat::pipeline::{CancelFlag, Job, Outcome, Pipeline, PipelineSettings, SaveAudio, TextSink};
 use diktat::EXAMPLE_CONFIG;
 
@@ -428,6 +432,7 @@ fn check(cli: &Cli) -> Result<ExitCode> {
         (true, Some(file)) => println!("last transcript: kept in {}", file.display()),
         (true, None) => println!("last transcript: kept in memory (XDG_RUNTIME_DIR is not set)"),
     }
+    check_notifications(&resolved.config.notifications, &mut warnings);
     check_microphone(resolved.config.audio.input_device.as_deref(), &mut warnings);
     for p in &resolved.profiles {
         if let Some(host) = p.post_process.as_ref().and_then(|pp| pp.remote_host()) {
@@ -512,6 +517,43 @@ fn check(cli: &Cli) -> Result<ExitCode> {
         println!("warning: {w}");
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Show the notification settings, and whether the notification service the
+/// daemon would show them with answers.
+fn check_notifications(config: &NotificationsConfig, warnings: &mut Vec<String>) {
+    if !config.enabled {
+        println!("desktop notifications: off");
+        return;
+    }
+    let level = match config.level {
+        NotifyLevel::Error => "errors",
+        NotifyLevel::Warning => "errors and warnings",
+    };
+    let urgency = match config.urgency {
+        NotifyUrgency::Low => "low",
+        NotifyUrgency::Normal => "normal",
+        NotifyUrgency::Critical => "critical",
+    };
+    let shown = match config.timeout_ms {
+        None => "as long as the service shows them".to_string(),
+        Some(0) => "until dismissed".to_string(),
+        Some(ms) => format!("for {ms} ms"),
+    };
+    let settings = format!("{level}, {urgency} urgency, shown {shown}");
+    match SessionBus::default().server_information() {
+        Ok(server) => println!(
+            "desktop notifications: {settings}, by {} {}",
+            server.name, server.version
+        ),
+        Err(e) => {
+            println!("desktop notifications: {settings}; no notification service answers");
+            warnings.push(format!(
+                "desktop notifications cannot be shown: {e:#}. Errors are still logged. \
+                 {SESSION_BUS_HINT}"
+            ));
+        }
+    }
 }
 
 /// How much audio `diktat check` records to see whether the microphone
@@ -779,6 +821,7 @@ fn transcribe(cli: &Cli, args: &TranscribeArgs) -> Result<()> {
             save_audio: None,
         },
         cancel: CancelFlag::default(),
+        notifier: Default::default(),
     };
     let job = Job {
         id: 1,
