@@ -174,7 +174,10 @@ pub enum Outcome {
     },
     /// The text was produced but the output failed to deliver it, wholly or
     /// in part. It is still the last transcript.
-    DeliveryFailed { text: String, error: String },
+    DeliveryFailed {
+        text: String,
+        error: String,
+    },
     /// VAD found no speech, the recording was empty, or the transcript was
     /// only one of `text.silence_phrases`.
     NoSpeech,
