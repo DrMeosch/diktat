@@ -7,7 +7,8 @@
 # What is real: the binary, the model download from Hugging Face with its
 # checksum, the ALSA capture and playback path (cpal), resampling, Silero VAD,
 # the speech engine, the control socket, SIGUSR2, the external-script output,
-# the status file and signal for status bars, and the shutdown.
+# the status file and signal for status bars, the last transcript delivered
+# again after a restart of the daemon (`diktat last`), and the shutdown.
 #
 # What is simulated: the microphone is a PulseAudio null sink whose monitor is
 # the default recording device, and tests/fixtures/jfk.wav is played into it
@@ -291,7 +292,7 @@ bar_pid=$!
 until [ -f "$work/bar-ready" ]; do sleep 0.1; done
 # An icon left by a daemon that did not stop cleanly, in the directory it
 # created; the file has the mode of this shell's umask, not diktat's.
-mkdir -p -m 700 "$(dirname "$status_file")"
+install -d -m 700 "$(dirname "$status_file")"
 echo REC >"$status_file"
 chmod 644 "$status_file"
 printf '$ %s\n' "$bin run --debug --save-audio $work/audio &"
@@ -421,6 +422,42 @@ fi
 daemon_pid=
 [ ! -e "$XDG_RUNTIME_DIR/diktat.sock" ] || fail "the control socket was left behind"
 bar_shows "(no file)" "$signals"
+
+step "the last transcript again, after a restart of the daemon"
+last_file=$XDG_RUNTIME_DIR/diktat/last
+if [ -f "$last_file" ] && [ "$(stat -c '%a' "$last_file")" = 600 ]; then
+    pass "the last transcript is kept in a private file"
+else
+    fail "no private file holds the last transcript ($(stat -c '%a' "$last_file" 2>&1))"
+fi
+printf '$ %s\n' "$bin run --debug &"
+"$bin" run --debug >>"$work/daemon.out" 2>>"$daemon_log" &
+daemon_pid=$!
+deadline=$((SECONDS + 60))
+until "$bin" status >/dev/null 2>&1; do
+    kill -0 "$daemon_pid" 2>/dev/null || { fail "the daemon exited during startup"; exit 1; }
+    [ "$SECONDS" -lt "$deadline" ] || { fail "the daemon did not answer within 60 s"; exit 1; }
+    sleep 0.2
+done
+[ "$(status_field last_transcript)" = kept ] ||
+    fail "status says the last transcript is '$(status_field last_transcript)' after the restart"
+run "$bin" last
+run cat "$out"
+# The script gets the last dictation (profile signal) once more, as it got it then.
+if [ "$(typed_lines)" -eq 3 ] && [ "$(sed -n 3p "$out")" = "$(sed -n 2p "$out")" ]; then
+    pass "diktat last handed the same transcript to the script again"
+else
+    fail "diktat last did not hand the last transcript to the script again"
+fi
+run "$bin" last --print | tee "$work/last.txt"
+if [ "$(cat "$work/last.txt")" = "$(sed -n 2p "$out" | cut -f2-)" ]; then
+    pass "diktat last --print printed the last transcript"
+else
+    fail "diktat last --print printed something else"
+fi
+run kill -TERM "$daemon_pid"
+wait "$daemon_pid" || fail "the restarted daemon exited with status $?"
+daemon_pid=
 
 step "daemon log"
 cat "$daemon_log"

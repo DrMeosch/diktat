@@ -44,6 +44,23 @@ fn listed_ids(output: &str) -> Vec<String> {
         .collect()
 }
 
+/// How the command ended and what it wrote to stderr, for assertion messages.
+fn outcome(o: &Output) -> String {
+    format!("{}, stderr:\n{}", o.status, stderr(o))
+}
+
+#[track_caller]
+fn assert_succeeded(o: &Output) {
+    assert!(o.status.success(), "{}", outcome(o));
+}
+
+/// The command reported an error: it exited with a non-zero code. A process
+/// killed by a signal (a crash such as SIGILL) has no exit code and fails this.
+#[track_caller]
+fn assert_failed(o: &Output) {
+    assert!(o.status.code().is_some_and(|c| c != 0), "{}", outcome(o));
+}
+
 fn stdout(o: &Output) -> String {
     String::from_utf8_lossy(&o.stdout).into_owned()
 }
@@ -61,13 +78,14 @@ fn write(dir: &Path, name: &str, content: &str) -> String {
 #[test]
 fn help_lists_the_commands() {
     let o = diktat(&["--help"]);
-    assert!(o.status.success());
+    assert_succeeded(&o);
     let text = stdout(&o);
     for command in [
         "run",
         "toggle",
         "cancel",
         "status",
+        "last",
         "check",
         "models",
         "devices",
@@ -75,6 +93,15 @@ fn help_lists_the_commands() {
     ] {
         assert!(text.contains(command), "help lacks `{command}`:\n{text}");
     }
+    let o = diktat(&["last", "--help"]);
+    let text = stdout(&o);
+    assert!(
+        text.contains("--print") && text.contains("--copy"),
+        "{text}"
+    );
+    // One way at a time.
+    let o = diktat(&["last", "--print", "--copy"]);
+    assert_failed(&o);
     let o = diktat(&["run", "--help"]);
     let text = stdout(&o);
     assert!(
@@ -85,12 +112,12 @@ fn help_lists_the_commands() {
 #[test]
 fn example_config_passes_check() {
     let example = diktat(&["example-config"]);
-    assert!(example.status.success());
+    assert_succeeded(&example);
     let dir = tempfile::tempdir().unwrap();
     let config = write(dir.path(), "config.yml", &stdout(&example));
 
     let o = diktat(&["-c", &config, "check"]);
-    assert!(o.status.success(), "{}", stderr(&o));
+    assert_succeeded(&o);
     let text = stdout(&o);
     assert!(text.contains("configuration OK: 4 profile(s)"), "{text}");
     assert!(text.contains("ctrl+shift+space"), "{text}");
@@ -104,7 +131,7 @@ fn example_config_passes_check() {
 #[test]
 fn missing_config_explains_how_to_create_one() {
     let o = diktat(&["check"]);
-    assert!(!o.status.success());
+    assert_failed(&o);
     let text = stderr(&o);
     assert!(text.contains("no configuration at"), "{text}");
     assert!(text.contains("diktat example-config"), "{text}");
@@ -136,7 +163,11 @@ fn config_errors_name_the_problem() {
     for (i, (yaml, expected)) in cases.iter().enumerate() {
         let config = write(dir.path(), &format!("c{i}.yml"), yaml);
         let o = diktat(&["-c", &config, "check"]);
-        assert!(!o.status.success(), "case {i} should fail");
+        assert!(
+            o.status.code().is_some_and(|c| c != 0),
+            "case {i} should fail: {}",
+            outcome(&o)
+        );
         let text = stderr(&o);
         assert!(
             text.contains(expected),
@@ -152,10 +183,10 @@ fn config_errors_name_the_problem() {
 #[test]
 fn models_list_and_path_work_without_a_config() {
     let o = diktat(&["models", "list"]);
-    assert!(o.status.success(), "{}", stderr(&o));
+    assert_succeeded(&o);
     let curated = listed_ids(&stdout(&o));
     let o = diktat(&["models", "list", "--all"]);
-    assert!(o.status.success(), "{}", stderr(&o));
+    assert_succeeded(&o);
     let all = listed_ids(&stdout(&o));
 
     // The short list is a selection from the full one, and every row is a
@@ -185,7 +216,7 @@ fn models_dir_comes_from_the_config() {
     let o = diktat(&["-c", &config, "models", "remove", &id]);
     assert!(stdout(&o).contains("is not downloaded"));
     let o = diktat(&["-c", &config, "models", "download", "nope"]);
-    assert!(!o.status.success());
+    assert_failed(&o);
     assert!(stderr(&o).contains("unknown model"));
 }
 
@@ -196,11 +227,13 @@ fn client_commands_report_a_missing_daemon() {
         vec!["toggle", "fast"],
         vec!["cancel"],
         vec!["stop"],
+        vec!["last"],
+        vec!["last", "--print"],
     ] {
         let mut args = vec!["--socket", "/nonexistent/diktat.sock"];
         args.extend(command);
         let o = diktat(&args);
-        assert!(!o.status.success());
+        assert_failed(&o);
         assert!(
             stderr(&o).contains("cannot reach the diktat daemon"),
             "{}",
@@ -235,7 +268,7 @@ fn transcribe_reports_missing_files_and_profiles() {
         stderr(&o)
     );
     let o = diktat(&["-c", &config, "transcribe", "tests/fixtures/jfk.wav"]);
-    assert!(!o.status.success());
+    assert_failed(&o);
     assert!(stderr(&o).contains("not downloaded"), "{}", stderr(&o));
 }
 
@@ -276,7 +309,7 @@ fn downloaded_models_are_marked_and_can_be_removed() {
     assert!(!stdout(&o).contains("not downloaded"), "{}", stdout(&o));
     // Nothing to fetch, so no network is needed.
     let o = diktat(&["-c", &config, "models", "download"]);
-    assert!(o.status.success(), "{}", stderr(&o));
+    assert_succeeded(&o);
     assert!(stdout(&o).contains("is already downloaded"));
 
     let o = diktat(&["-c", &config, "models", "remove", &id]);
@@ -303,18 +336,18 @@ fn local_model_files_are_left_to_the_user() {
     let dir = tempfile::tempdir().unwrap();
     let config = local_model_config(dir.path(), "");
     let o = diktat(&["-c", &config, "check"]);
-    assert!(o.status.success(), "{}", stderr(&o));
+    assert_succeeded(&o);
     let text = stdout(&o);
     assert!(text.contains("mine.gguf does not exist"), "{text}");
 
     let o = diktat(&["-c", &config, "models", "download"]);
-    assert!(!o.status.success());
+    assert_failed(&o);
     assert!(stderr(&o).contains("local file path"), "{}", stderr(&o));
     let model = dir.path().join("mine.gguf");
     std::fs::write(&model, b"weights").unwrap();
     let model_path = model.to_str().unwrap();
     let o = diktat(&["-c", &config, "models", "remove", model_path]);
-    assert!(!o.status.success());
+    assert_failed(&o);
     assert!(stderr(&o).contains("delete it yourself"), "{}", stderr(&o));
     assert!(model.exists());
 }
@@ -330,7 +363,7 @@ fn check_warns_about_desktop_tools_only_when_a_profile_needs_them() {
             .env_remove("DISPLAY")
             .output()
             .unwrap();
-        assert!(o.status.success(), "{}", stderr(&o));
+        assert_succeeded(&o);
         stdout(&o)
     };
 
@@ -362,7 +395,7 @@ fn check_warns_about_a_key_other_users_can_read() {
         let config = local_model_config(dir.path(), extra);
         std::fs::set_permissions(&config, std::fs::Permissions::from_mode(mode)).unwrap();
         let o = diktat(&["-c", &config, "check"]);
-        assert!(o.status.success(), "{}", stderr(&o));
+        assert_succeeded(&o);
         stdout(&o)
     };
     let text = check(&with_key, 0o644);
@@ -390,14 +423,14 @@ fn check_names_the_machines_that_receive_transcripts() {
         write(dir.path(), "config.yml", &config)
     };
     let o = diktat(&["-c", &path("https://llm.example.org/v1"), "check"]);
-    assert!(o.status.success(), "{}", stderr(&o));
+    assert_succeeded(&o);
     assert!(
         stdout(&o).contains("profile a sends transcripts to llm.example.org"),
         "{}",
         stdout(&o)
     );
     let o = diktat(&["-c", &path("http://localhost:11434/v1"), "check"]);
-    assert!(o.status.success(), "{}", stderr(&o));
+    assert_succeeded(&o);
     assert!(!stdout(&o).contains("sends transcripts"), "{}", stdout(&o));
 }
 
@@ -426,7 +459,7 @@ fn check_warns_about_custom_words_a_model_cannot_use() {
     };
     let check = |config: &str| {
         let o = diktat(&["-c", config, "check"]);
-        assert!(o.status.success(), "{}", stderr(&o));
+        assert_succeeded(&o);
         stdout(&o)
     };
     let words = "    custom_words: [MikroTik]\n";
@@ -467,7 +500,7 @@ fn check_reports_options_of_the_former_keyboard_reader() {
     let dir = tempfile::tempdir().unwrap();
     let config = local_model_config(dir.path(), "hotkeys:\n  grab: true\n  rescan_secs: 3\n");
     let o = diktat(&["-c", &config, "check"]);
-    assert!(o.status.success(), "{}", stderr(&o));
+    assert_succeeded(&o);
     let text = stdout(&o);
     assert!(
         text.contains("warning: hotkeys.grab, hotkeys.rescan_secs no longer have any effect"),
@@ -478,7 +511,7 @@ fn check_reports_options_of_the_former_keyboard_reader() {
 #[test]
 fn devices_lists_every_kind_of_device_without_any_hardware() {
     let o = diktat(&["devices"]);
-    assert!(o.status.success(), "{}", stderr(&o));
+    assert_succeeded(&o);
     let text = stdout(&o);
     for heading in ["Microphones:", "Speakers:"] {
         assert!(text.contains(heading), "no `{heading}` in:\n{text}");
@@ -510,7 +543,7 @@ fn transcribe_checks_the_recording_before_it_needs_the_model() {
 
     let notes = write(dir.path(), "notes.txt", "not a sound file");
     let o = diktat(&["-c", &config, "transcribe", &notes]);
-    assert!(!o.status.success());
+    assert_failed(&o);
     let text = stderr(&o);
     assert!(text.contains("cannot open WAV file"), "{text}");
 
@@ -518,7 +551,7 @@ fn transcribe_checks_the_recording_before_it_needs_the_model() {
     let quiet = dir.path().join("quiet.wav");
     silence(&quiet);
     let o = diktat(&["-c", &config, "transcribe", quiet.to_str().unwrap()]);
-    assert!(o.status.success(), "{}", stderr(&o));
+    assert_succeeded(&o);
     assert_eq!(stdout(&o), "");
     assert!(stderr(&o).contains("no speech detected"), "{}", stderr(&o));
 }
@@ -529,7 +562,7 @@ fn transcribe_reports_a_model_file_that_is_not_a_model() {
     let config = local_model_config(dir.path(), "");
     std::fs::write(dir.path().join("mine.gguf"), b"not a model").unwrap();
     let o = diktat(&["-c", &config, "transcribe", "tests/fixtures/jfk.wav"]);
-    assert!(!o.status.success());
+    assert_failed(&o);
     let text = stderr(&o);
     assert!(text.contains("cannot load model"), "{text}");
     assert!(text.contains("mine.gguf"), "{text}");
@@ -561,7 +594,7 @@ fn transcribe_reports_a_gpu_backend_the_build_or_the_machine_lacks() {
             .env("CUDA_VISIBLE_DEVICES", "")
             .output()
             .unwrap();
-        assert!(!o.status.success());
+        assert_failed(&o);
         let text = stderr(&o);
         let expected = if name == build {
             format!("found no {name} device")
@@ -616,10 +649,10 @@ fn configured_models_are_downloaded_verified_listed_and_removed() {
     let file = dir.path().join("talk-de/ggml-model-q5_0.bin");
 
     let o = diktat(&["-c", &config, "models", "list"]);
-    assert!(o.status.success(), "{}", stderr(&o));
+    assert_succeeded(&o);
     assert!(listed_ids(&stdout(&o)).contains(&"talk-de".to_string()));
     let o = diktat(&["-c", &config, "check"]);
-    assert!(o.status.success(), "{}", stderr(&o));
+    assert_succeeded(&o);
     let text = stdout(&o);
     assert!(text.contains("talk-de:Q5_0"), "{text}");
     assert!(
@@ -629,7 +662,7 @@ fn configured_models_are_downloaded_verified_listed_and_removed() {
 
     // Every model the profiles use, as for a catalog model.
     let o = diktat(&["-c", &config, "models", "download"]);
-    assert!(o.status.success(), "{}", stderr(&o));
+    assert_succeeded(&o);
     assert_eq!(std::fs::read(&file).unwrap(), weights);
     let request = seen.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(
@@ -655,7 +688,7 @@ fn a_configured_model_with_the_wrong_checksum_is_not_kept() {
     let dir = tempfile::tempdir().unwrap();
     let config = custom_model_config(dir.path(), &url, &"0".repeat(64));
     let o = diktat(&["-c", &config, "models", "download", "talk-de:q5_0"]);
-    assert!(!o.status.success());
+    assert_failed(&o);
     assert!(stderr(&o).contains("checksum mismatch"), "{}", stderr(&o));
     assert!(!dir.path().join("talk-de/ggml-model-q5_0.bin").exists());
 }
@@ -675,10 +708,10 @@ fn models_commands_need_only_the_profiles_they_act_on() {
     let o = diktat(&["-c", &config, "models", "path"]);
     assert_eq!(stdout(&o).trim(), dir.path().to_str().unwrap());
     let o = diktat(&["-c", &config, "models", "list"]);
-    assert!(o.status.success(), "{}", stderr(&o));
+    assert_succeeded(&o);
     // Downloading the profiles' models names the profile and the file.
     let o = diktat(&["-c", &config, "models", "download"]);
-    assert!(!o.status.success());
+    assert_failed(&o);
     let text = stderr(&o);
     assert!(
         text.contains("profile `a`: unknown model `no-such-model`"),
@@ -690,6 +723,6 @@ fn models_commands_need_only_the_profiles_they_act_on() {
     // the defaults.
     let broken = write(dir.path(), "broken.yml", "models:\n  dri: /x\n");
     let o = diktat(&["-c", &broken, "models", "path"]);
-    assert!(!o.status.success());
+    assert_failed(&o);
     assert!(stderr(&o).contains("dri"), "{}", stderr(&o));
 }

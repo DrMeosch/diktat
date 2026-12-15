@@ -6,7 +6,7 @@
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -109,6 +109,18 @@ impl<T: TextSink + ?Sized> TextSink for Box<T> {
     }
 }
 
+/// One output shared by threads, used by one at a time: what one thread
+/// pastes is not mixed up with what another does.
+impl<T: TextSink + ?Sized> TextSink for Arc<Mutex<T>> {
+    fn emit(&mut self, text: &str, output: &OutputConfig, profile: &str) -> Result<()> {
+        // A thread that panicked while delivering left nothing half done
+        // that matters to the next delivery.
+        self.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .emit(text, output, profile)
+    }
+}
+
 /// Error a [`Transcriber`] returns when a run was aborted by a user cancel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cancelled;
@@ -159,6 +171,12 @@ pub enum Outcome {
         /// The transcript before LLM post-processing.
         raw: String,
         post_processed: bool,
+    },
+    /// The text was produced but the output failed to deliver it, wholly or
+    /// in part. It is still the last transcript.
+    DeliveryFailed {
+        text: String,
+        error: String,
     },
     /// VAD found no speech, the recording was empty, or the transcript was
     /// only one of `text.silence_phrases`.
@@ -392,7 +410,12 @@ where
         if profile.output.append_trailing_space {
             out_text.push(' ');
         }
-        self.sink.emit(&out_text, &profile.output, &profile.name)?;
+        if let Err(e) = self.sink.emit(&out_text, &profile.output, &profile.name) {
+            return Ok(Outcome::DeliveryFailed {
+                text: final_text,
+                error: format!("{e:#}"),
+            });
+        }
         log::info!(
             "[{}] {} chars in {:.2}s{}",
             profile.name,
@@ -1099,10 +1122,13 @@ mod tests {
     }
 
     #[test]
-    fn sink_error_is_reported() {
+    fn sink_error_is_reported_with_the_text() {
         let (mut p, _) = pipeline();
         p.sink.fail = true;
-        assert!(p.process(&job(&p, profile())).is_err());
+        assert!(matches!(
+            p.process(&job(&p, profile())).unwrap(),
+            Outcome::DeliveryFailed { text, .. } if !text.is_empty()
+        ));
     }
 
     #[test]

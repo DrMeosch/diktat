@@ -10,7 +10,7 @@ use clap::{Args, Parser, Subcommand};
 use diktat::audio::{self, Recorder, MODEL_RATE};
 use diktat::catalog::{self, Catalog, ModelRef};
 use diktat::config::{self, Config, OutputConfig, Resolved};
-use diktat::control::{self, Request};
+use diktat::control::{self, LastDelivery, Request};
 use diktat::daemon::{self, RunOptions};
 use diktat::engine::{self, CustomWordsUse, Engine};
 use diktat::llm::HttpLlm;
@@ -55,6 +55,16 @@ enum Command {
     Status {
         #[arg(long)]
         json: bool,
+    },
+    /// Deliver the last transcript again: with the output of the profile it
+    /// came from when that has its own, else the global output
+    Last {
+        /// Print it to stdout instead
+        #[arg(long, conflicts_with = "copy")]
+        print: bool,
+        /// Copy it to the clipboard instead
+        #[arg(long)]
+        copy: bool,
     },
     /// Validate the configuration and the environment
     Check,
@@ -263,6 +273,14 @@ fn dispatch(cli: &Cli) -> Result<ExitCode> {
         Command::Stop => return client(cli, Request::Stop),
         Command::Cancel => return client(cli, Request::Cancel),
         Command::Status { json } => return status(cli, *json),
+        Command::Last { print, copy } => {
+            let how = match (print, copy) {
+                (true, _) => LastDelivery::Print,
+                (_, true) => LastDelivery::Copy,
+                _ => LastDelivery::Output,
+            };
+            return client(cli, Request::Last { how });
+        }
         Command::Check => return check(cli),
         Command::Models { command } => models(cli, command)?,
         Command::Devices => devices(),
@@ -276,7 +294,7 @@ fn dispatch(cli: &Cli) -> Result<ExitCode> {
 fn client(cli: &Cli, request: Request) -> Result<ExitCode> {
     let response = control::send(&socket_path(cli), &request)?;
     if response.ok {
-        println!("{}", response.message);
+        println!("{}", response.text.as_ref().unwrap_or(&response.message));
         Ok(ExitCode::SUCCESS)
     } else {
         eprintln!("error: {}", response.message);
@@ -303,6 +321,16 @@ fn status(cli: &Cli, json: bool) -> Result<ExitCode> {
         status.completed, status.failed
     );
     println!("shortcuts:  {}", status.shortcuts);
+    println!(
+        "last:       {}",
+        match status.last_transcript.as_str() {
+            "kept" => "a transcript is kept for `diktat last`",
+            "none" => "nothing kept yet",
+            "off" => "not kept (output.keep_last: false)",
+            // A daemon of another version.
+            other => other,
+        }
+    );
     println!("profiles:");
     for p in &status.profiles {
         println!(
@@ -391,6 +419,11 @@ fn check(cli: &Cli) -> Result<ExitCode> {
             resolved.status_file.display()
         ),
     }
+    match (resolved.config.output.keep_last, &resolved.last_file) {
+        (false, _) => println!("last transcript: not kept"),
+        (true, Some(file)) => println!("last transcript: kept in {}", file.display()),
+        (true, None) => println!("last transcript: kept in memory (XDG_RUNTIME_DIR is not set)"),
+    }
     for p in &resolved.profiles {
         if let Some(host) = p.post_process.as_ref().and_then(|pp| pp.remote_host()) {
             println!("profile {} sends transcripts to {host}", p.name);
@@ -417,10 +450,20 @@ fn check(cli: &Cli) -> Result<ExitCode> {
         ));
     }
 
+    // `diktat last` delivers with the global output what a profile without
+    // an output of its own (or one no longer configured) dictated.
     let needs_xdotool = resolved
         .profiles
         .iter()
-        .any(|p| p.output.method.uses_xdotool());
+        .map(|p| p.output.method)
+        .chain(
+            resolved
+                .config
+                .output
+                .keep_last
+                .then_some(resolved.output.method),
+        )
+        .any(|method| method.uses_xdotool());
     if needs_xdotool && !on_path("xdotool") {
         warnings.push("xdotool is not installed; text cannot be pasted or typed".into());
     }
@@ -674,6 +717,7 @@ fn transcribe(cli: &Cli, args: &TranscribeArgs) -> Result<()> {
                 println!("{text}");
             }
         }
+        Outcome::DeliveryFailed { error, .. } => bail!("{error}"),
         Outcome::NoSpeech => eprintln!("no speech detected"),
         Outcome::EmptyTranscript => eprintln!("the model returned no text"),
         Outcome::Cancelled => eprintln!("cancelled"),
