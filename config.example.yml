@@ -204,7 +204,8 @@ status:
 # Desktop notifications for errors and warnings, through the notification
 # service of the desktop (org.freedesktop.Notifications on the session bus:
 # dunst, mako, GNOME, KDE, Xfce, ...). Each names the cause and, where diktat
-# knows it, the fix, as the log does; never the dictated text. The same
+# knows it, the fix, as the log does; never the dictated text (a failed
+# delivery, post-processing or filter says the details are in the log). The same
 # message again (each press while the microphone stays muted) replaces the
 # notification shown before. Without a notification service, diktat logs that
 # once and goes on.

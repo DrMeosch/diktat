@@ -568,11 +568,7 @@ fn deliver(
             log::error!("cannot deliver the last transcript: {error}");
             notifier.notify(Notice::error(
                 format!("Text not delivered ({})", transcript.profile),
-                notify::without_text(
-                    &format!("cannot deliver the last transcript: {error}"),
-                    &transcript.text,
-                    "cannot deliver the last transcript; the details are in the log",
-                ),
+                "cannot deliver the last transcript; the details are in the log",
             ));
             Response::error(format!("cannot deliver the last transcript: {error}"))
         }
@@ -994,11 +990,8 @@ impl<M: Microphone> Daemon<M> {
             }
             Ok(Outcome::DeliveryFailed { text, error }) => {
                 self.last.set(&report.profile, &text);
-                let mut body = notify::without_text(
-                    &error,
-                    &text,
-                    "the text could not be delivered; the details are in the log",
-                );
+                let mut body =
+                    String::from("the text could not be delivered; the details are in the log");
                 if matches!(self.last.get(), Kept::Transcript(_)) {
                     body.push_str("; `diktat last` delivers it again");
                 }
@@ -2768,7 +2761,8 @@ profiles:
         let shown = notices(&t);
         assert_eq!(shown.len(), 2, "{shown:?}");
         assert!(shown.iter().all(|n| n.level == notify::Level::Error));
-        assert!(shown[0].body.contains("cannot paste"), "{:?}", shown[0]);
+        assert!(!shown[0].body.contains("cannot paste"), "{:?}", shown[0]);
+        assert!(shown[0].body.contains("log"), "{:?}", shown[0]);
         assert!(shown[0].body.contains("diktat last"), "{:?}", shown[0]);
         assert!(
             shown[1].body.contains("cannot transcribe"),

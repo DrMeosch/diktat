@@ -264,7 +264,23 @@ wait_idle() {
 # ---------------------------------------------------------------------------
 step "PipeWire session"
 # ---------------------------------------------------------------------------
-dbus_pid=$(dbus-daemon --session --address="unix:path=$XDG_RUNTIME_DIR/bus" --fork --print-pid)
+# A bus with no service directories, so that no notification daemon
+# installed on the host is started on demand.
+cat >"$work/session-bus.conf" <<EOF
+<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>session</type>
+  <listen>unix:path=$XDG_RUNTIME_DIR/bus</listen>
+  <auth>EXTERNAL</auth>
+  <policy context="default">
+    <allow send_destination="*" eavesdrop="true"/>
+    <allow eavesdrop="true"/>
+    <allow own="*"/>
+  </policy>
+</busconfig>
+EOF
+dbus_pid=$(dbus-daemon --config-file="$work/session-bus.conf" --fork --print-pid)
 export DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus
 pipewire >"$work/pipewire.log" 2>&1 &
 server_pids+=($!)
@@ -295,6 +311,13 @@ cat >"$work/typed.sh" <<'EOF'
 printf '%s\t%s\n' "$1" "$(cat)" >>"$DIKTAT_E2E_OUT"
 EOF
 chmod +x "$work/typed.sh"
+cat >"$work/failing.sh" <<'EOF'
+#!/bin/sh
+# An output script that fails and says why with the text it was given.
+echo "cannot handle: $(cat)" >&2
+exit 1
+EOF
+chmod +x "$work/failing.sh"
 export DIKTAT_E2E_OUT=$out
 cat >"$XDG_CONFIG_HOME/diktat/config.yml" <<EOF
 output:
@@ -304,6 +327,12 @@ profiles:
   dictate:
     model: $model
     language: en
+  failing:
+    model: $model
+    language: en
+    output:
+      method: external_script
+      script: $work/failing.sh
 status:
   icons: {recording: REC, transcribing: BUSY, error: ERR, idle: IDLE}
   signal: null
@@ -528,6 +557,25 @@ else
     fail "the desktop did not show that the microphone delivers only digital silence"
 fi
 run pactl set-default-source diktat_mic
+
+step "dictation whose output script fails and quotes the transcript"
+run "$bin" start failing
+speak
+sleep 0.5
+run "$bin" stop
+wait_idle
+if notified_awaits "Text not delivered (failing)" 1 &&
+    notifications "Text not delivered (failing)" |
+    grep -F "the details are in the log" >/dev/null; then
+    pass "the desktop showed that the text was not delivered, and where the details are"
+else
+    fail "the desktop did not show that the text was not delivered"
+fi
+if grep -F "cannot handle:" "$daemon_log" >/dev/null; then
+    pass "the log keeps the script's message"
+else
+    fail "the log does not hold the script's message"
+fi
 
 step "desktop notifications"
 run cat "$notified"

@@ -225,7 +225,8 @@ load or download, a transcription or delivery that failed, and a shortcut
 that another program registered first. Warnings say what diktat did instead:
 post-processing that failed (the raw transcript was typed) and a text filter
 that failed (the text was typed unfiltered). Notifications never contain the
-dictated text, and the same message again replaces the one on screen instead
+dictated text; a failed delivery, post-processing or filter says that the
+details are in the log. The same message again replaces the one on screen instead
 of adding another.
 
 diktat sends them to the desktop's notification service on the session bus

@@ -9,8 +9,9 @@
 //! (`notifications.enabled` and `level`) and which notification a notice
 //! replaces: the same notice again (a shortcut pressed again while the
 //! microphone stays muted) replaces the one shown before instead of stacking
-//! up. A notice never holds dictated text: its text is the cause and the fix,
-//! as the log gives them.
+//! up. A notice never holds dictated text, nor the output of an external
+//! program or API (which may quote it): where an error carries that, the
+//! notice says the details are in the log.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
@@ -58,29 +59,6 @@ impl Notice {
     }
 }
 
-/// `message` for a notification about a dictation of `text`, or `instead`
-/// when `message` quotes any of the dictated text (as a server's error
-/// message or a filter's stderr may): the text never reaches the
-/// notification history. A quote is the whole text or any three words of it
-/// in a row, ignoring case and spacing.
-pub fn without_text(message: &str, text: &str, instead: &str) -> String {
-    if quotes(message, text) {
-        instead.to_string()
-    } else {
-        message.to_string()
-    }
-}
-
-fn quotes(message: &str, text: &str) -> bool {
-    let words = |s: &str| -> Vec<String> { s.split_whitespace().map(str::to_lowercase).collect() };
-    let (message, text) = (words(message).join(" "), words(text));
-    if text.is_empty() {
-        return false;
-    }
-    text.windows(text.len().min(3))
-        .any(|run| message.contains(&run.join(" ")))
-}
-
 /// One notification as the service shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Notification {
@@ -96,6 +74,10 @@ pub struct Notification {
 
 /// A notification service, such as the one on the session bus.
 pub trait NotificationService {
+    /// Who runs the service now; another owner than before is another
+    /// notification daemon, which knows none of the ids given earlier.
+    fn owner(&mut self) -> Result<String>;
+
     /// Show `notification`; returns the id the service gave it.
     fn show(&mut self, notification: &Notification) -> Result<u32>;
 }
@@ -112,6 +94,8 @@ pub struct Notifications<S> {
     /// (summary, body) of the notices shown last and their notifications'
     /// ids, oldest first.
     shown: VecDeque<((String, String), u32)>,
+    /// Who ran the service when `shown` was filled.
+    owner: Option<String>,
     /// Whether the last notification could not be shown, so that a missing
     /// service is reported once and not at every notice.
     failing: bool,
@@ -123,6 +107,7 @@ impl<S: NotificationService> Notifications<S> {
             config: config.clone(),
             service,
             shown: VecDeque::new(),
+            owner: None,
             failing: false,
         }
     }
@@ -143,6 +128,13 @@ impl<S: NotificationService> Notifications<S> {
             return;
         }
         let key = (notice.summary.clone(), notice.body.clone());
+        let owner = match self.service.owner() {
+            Ok(owner) => owner,
+            Err(e) => return self.not_shown(e),
+        };
+        if self.owner.replace(owner.clone()) != Some(owner) {
+            self.shown.clear();
+        }
         let replaces = self
             .shown
             .iter()
@@ -171,15 +163,20 @@ impl<S: NotificationService> Notifications<S> {
                     self.shown.pop_front();
                 }
             }
-            Err(e) if self.failing => log::debug!("desktop notification not shown: {e:#}"),
-            Err(e) => {
-                log::warn!(
-                    "desktop notifications cannot be shown ({e:#}); errors are still logged. \
-                     Set notifications.enabled to false to stop trying. {}",
-                    SESSION_BUS_HINT
-                );
-                self.failing = true;
-            }
+            Err(e) => self.not_shown(e),
+        }
+    }
+
+    fn not_shown(&mut self, e: anyhow::Error) {
+        if self.failing {
+            log::debug!("desktop notification not shown: {e:#}");
+        } else {
+            log::warn!(
+                "desktop notifications cannot be shown ({e:#}); errors are still logged. \
+                 Set notifications.enabled to false to stop trying. {}",
+                SESSION_BUS_HINT
+            );
+            self.failing = true;
         }
     }
 }
@@ -321,6 +318,25 @@ impl SessionBus {
 }
 
 impl NotificationService for SessionBus {
+    fn owner(&mut self) -> Result<String> {
+        let connected = match &self.connection {
+            Some(connected) => connected,
+            None => {
+                let connected = self.connect()?;
+                self.connection.insert(connected)
+            }
+        };
+        let owner = zbus::block_on(async {
+            let bus = zbus::fdo::DBusProxy::new(connected.proxy.connection()).await?;
+            let name = zbus::names::BusName::try_from(DESTINATION).map_err(zbus::Error::from)?;
+            bus.get_name_owner(name).await.map_err(zbus::Error::from)
+        });
+        owner.map(|owner| owner.to_string()).map_err(|e| {
+            self.connection = None;
+            no_service(e)
+        })
+    }
+
     fn show(&mut self, notification: &Notification) -> Result<u32> {
         let connected = match &self.connection {
             Some(connected) => connected,
@@ -427,9 +443,17 @@ mod tests {
     struct FakeService {
         shown: Rc<RefCell<Vec<Notification>>>,
         down: Rc<RefCell<bool>>,
+        owner: Rc<RefCell<String>>,
     }
 
     impl NotificationService for FakeService {
+        fn owner(&mut self) -> Result<String> {
+            if *self.down.borrow() {
+                anyhow::bail!("no notification service runs on the session bus");
+            }
+            Ok(self.owner.borrow().clone())
+        }
+
         fn show(&mut self, notification: &Notification) -> Result<u32> {
             if *self.down.borrow() {
                 anyhow::bail!("no notification service runs on the session bus");
@@ -480,6 +504,22 @@ mod tests {
         let shown = service.shown.borrow().clone();
         assert_eq!(shown[5].replaces, 0);
         assert_eq!(shown[6].replaces, first);
+    }
+
+    #[test]
+    fn a_new_notification_daemon_is_given_no_old_ids() {
+        let (mut n, service) = rig("{enabled: true}");
+        *service.owner.borrow_mut() = ":1.10".into();
+        let muted = Notice::error("Cannot record", "the microphone is muted");
+        n.notify(&muted);
+        n.notify(&muted);
+        assert_ne!(service.shown.borrow()[1].replaces, 0);
+        // The daemon is restarted: another owner of the name.
+        *service.owner.borrow_mut() = ":1.42".into();
+        n.notify(&muted);
+        assert_eq!(service.shown.borrow()[2].replaces, 0);
+        n.notify(&muted);
+        assert_ne!(service.shown.borrow()[3].replaces, 0);
     }
 
     #[test]
@@ -570,29 +610,6 @@ mod tests {
         // Nor does one whose thread is gone.
         drop(notices);
         notifier.notify(Notice::error("Cannot record", "muted"));
-    }
-
-    #[test]
-    fn dictated_text_is_kept_out_of_messages() {
-        let text = "the secret plan for Monday";
-        let log = "see the log";
-        let quoting = [
-            format!("HTTP 400: cannot parse `{text}`"),
-            "HTTP 400: cannot parse `The Secret\n plan`…".to_string(),
-            "filter: unknown word in 'plan for monday'".to_string(),
-        ];
-        for message in &quoting {
-            assert_eq!(without_text(message, text, log), log, "{message}");
-        }
-        let plain = "request to http://localhost/v1/chat/completions failed: timeout";
-        assert_eq!(without_text(plain, text, log), plain);
-        assert_eq!(without_text(plain, "  ", log), plain);
-        // A short text counts as quoted only as a whole.
-        assert_eq!(without_text("exit status 1", "yes", log), "exit status 1");
-        assert_eq!(
-            without_text("bad input: Yes please", "yes please", log),
-            log
-        );
     }
 
     #[test]

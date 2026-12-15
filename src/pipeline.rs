@@ -405,14 +405,10 @@ where
                 log::warn!("{why}");
                 self.notifier.notify(Notice::warning(
                     format!("Post-processing failed ({})", profile.name),
-                    notify::without_text(
-                        &why,
-                        &raw,
-                        &format!(
-                            "post-processing with `{}` failed, using the raw transcript; the \
-                             details are in the log",
-                            spec.provider
-                        ),
+                    format!(
+                        "post-processing with `{}` failed, using the raw transcript; the \
+                         details are in the log",
+                        spec.provider
                     ),
                 ));
             }
@@ -461,14 +457,10 @@ where
                     log::warn!("[{}] {why}", profile.name);
                     self.notifier.notify(Notice::warning(
                         format!("Text filter failed ({})", profile.name),
-                        notify::without_text(
-                            &why,
-                            &final_text,
-                            &format!(
-                                "the text filter `{}` failed, delivering the text unfiltered; \
-                                 the details are in the log",
-                                spec.program()
-                            ),
+                        format!(
+                            "the text filter `{}` failed, delivering the text unfiltered; \
+                             the details are in the log",
+                            spec.program()
                         ),
                     ));
                 }
@@ -996,15 +988,15 @@ mod tests {
     }
 
     #[test]
-    fn a_post_processing_error_that_quotes_the_transcript_is_not_notified_with_it() {
+    fn a_post_processing_error_is_not_notified_with_its_message() {
         let (mut p, _) = pipeline();
         let notices = listen(&mut p);
-        p.post.reply = Err("HTTP 400: cannot handle `hello world`".into());
+        p.post.reply = Err("HTTP 400: cannot handle `unknown contact Ronja`".into());
         let mut prof = profile();
         prof.post_process = Some(spec());
         p.process(&job(&p, prof)).unwrap();
         let notice = notices.try_recv().unwrap();
-        assert!(!notice.body.contains("hello world"), "{notice:?}");
+        assert!(!notice.body.contains("Ronja"), "{notice:?}");
         assert!(notice.body.contains("`local`"), "{notice:?}");
         assert!(notice.body.contains("log"), "{notice:?}");
     }
