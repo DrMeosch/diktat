@@ -295,7 +295,6 @@ fn tap(conn: &RustConnection, key: u8) {
     up(conn, key);
 }
 
-
 /// Three push-to-talk profiles on chords that share keys, a toggle
 /// profile and a cancel button. Shortcuts come from this configuration only.
 fn config(dir: &Path) -> String {
