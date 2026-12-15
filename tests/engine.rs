@@ -202,6 +202,46 @@ fn transcribes_real_speech_end_to_end() {
     assert_eq!(pipeline.sink.0, vec![text]);
 }
 
+/// `diktat transcribe` runs the profile's text filter, so a filter can be
+/// tried out on a recording; `--no-filter` leaves it out.
+#[test]
+fn transcribe_applies_the_profiles_text_filter() {
+    let Some(model) = test_model() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.yml");
+    let yaml = format!(
+        "output:\n  filter: {{command: [sed, -e, s/country/land/gI]}}\n\
+         profiles:\n  a: {{model: {}}}\n",
+        model.display()
+    );
+    std::fs::write(&config, yaml).unwrap();
+    let transcribe = |extra: &[&str]| {
+        let o = std::process::Command::new(env!("CARGO_BIN_EXE_diktat"))
+            .arg("-c")
+            .arg(&config)
+            .args(["transcribe", "-p", "a"])
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/jfk.wav"))
+            .args(extra)
+            .env("XDG_DATA_HOME", dir.path())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&o.stderr);
+        assert!(o.status.success(), "{stderr}");
+        String::from_utf8_lossy(&o.stdout).to_lowercase()
+    };
+    let filtered = transcribe(&[]);
+    assert!(
+        filtered.contains("what your land can do for you"),
+        "{filtered}"
+    );
+    assert!(!filtered.contains("country"), "{filtered}");
+    let unfiltered = transcribe(&["--no-filter"]);
+    assert!(
+        unfiltered.contains("what your country can do for you"),
+        "{unfiltered}"
+    );
+}
+
 #[test]
 fn long_audio_and_language_options_work_with_a_real_model() {
     let Some(model) = test_model() else { return };

@@ -24,7 +24,8 @@ profiles:
 - Global shortcuts registered with the X server: hold-to-talk, toggle, or
   hold-or-tap, per profile.
 - Silero voice activity detection, start/stop tones, optional LLM clean-up via
-  any OpenAI-compatible API.
+  any OpenAI-compatible API, and an optional filter program that rewrites the
+  text before it is pasted.
 - One YAML file. Runs as a systemd user service or in a terminal, with a debug
   mode that shows what it hears and does.
 
@@ -105,8 +106,8 @@ diktat run --debug --save-audio ~/.cache/diktat/audio   # keep every recording a
 ```
 
 Debug mode adds timestamps, shortcut events, recording length and level, what
-VAD kept, model load and transcription times, the recognized text and the LLM
-result. `-v` also shows the speech engine's own output. Because debug mode logs
+VAD kept, model load and transcription times, the recognized text, the LLM
+result, and the text before and after the text filter with its run time. `-v` also shows the speech engine's own output. Because debug mode logs
 what you dictate, a service started with `--debug` writes it to the journal,
 which is kept on disk.
 
@@ -134,8 +135,9 @@ API keys for post-processing (see `api_key_env` in the configuration) go into
 `~/.config/diktat/env`, one `OPENAI_API_KEY=...` line each; make the file
 private with `chmod 600`. The unit reads it as an `EnvironmentFile`. The unit
 also makes the files diktat creates private (`UMask=0077`) and sets a few
-hardening options; `NoNewPrivileges` keeps an `external_script` from using
-`sudo`, so remove it from the unit if your script needs that.
+hardening options; `NoNewPrivileges` keeps an `external_script` or a
+[text filter](#text-filter) from using `sudo`, so remove it from the unit if
+your script needs that.
 
 For a debug session, stop the service first (`systemctl --user stop diktat`);
 only one daemon runs at a time.
@@ -183,8 +185,8 @@ pkill -USR2 -x diktat      # toggle the default profile, like Handy
 
 The daemon writes the icon of its state to `$XDG_RUNTIME_DIR/diktat/status`
 (`~/.local/state/diktat/status` when that variable is not set): 🎤 while
-recording, ⏳ while a stopped recording waits, is transcribed, post-processed
-or typed, ⚠ for 3 s after an error, and nothing when idle. A recording that
+recording, ⏳ while a stopped recording waits, is transcribed, post-processed,
+filtered or typed, ⚠ for 3 s after an error, and nothing when idle. A recording that
 goes on wins over the transcriptions still pending. After each change diktat
 sends `SIGRTMIN+19` to your processes named `dwmblocks`, so the bar shows it
 at once. In dwmblocks' `blocks.h`:
@@ -206,7 +208,9 @@ process are set in the `status` section of the configuration, and
 
 `output.method` (globally or per profile): `ctrl_v`, `ctrl_shift_v` (terminals),
 `shift_insert`, `direct` (typed with `xdotool type`), `clipboard`,
-`external_script`, `stdout`, `none`. Paste methods restore the previous
+`external_script` (the text goes to the program in `output.script` on stdin,
+with the profile name as its argument, instead of being pasted), `stdout`,
+`none`. Paste methods restore the previous
 clipboard text unless `clipboard: keep`. `auto_submit: enter` presses Enter
 afterwards.
 
@@ -225,8 +229,9 @@ as a dictation. With `stdout` the text is printed by `diktat last` itself;
 `--print` prints it and `--copy` copies it to the clipboard instead. A daemon
 started with `--dry-run` prints it too.
 
-The last transcript is the text as it was delivered, after clean-up and
-post-processing. A dictation whose paste failed does replace it, so
+The last transcript is the text as it was delivered, after clean-up,
+post-processing and the [text filter](#text-filter), which `diktat last` does
+not run again. A dictation whose paste failed does replace it, so
 `diktat last` can deliver it again. A recording without speech, a cancelled
 dictation, a failed transcription and `diktat transcribe` do not. It is kept in
 `$XDG_RUNTIME_DIR/diktat/last`, readable only by you and held in memory: it
@@ -327,6 +332,61 @@ A provider with an API key is used only over `https://` or on this machine.
 For plain `http://` to another machine, which sends the key and the
 transcripts unencrypted, set `allow_plain_http: true` on the provider.
 
+### Text filter
+
+A filter is a program that rewrites the text before the output method
+delivers it, with the profile's paste keys, clipboard handling and
+`auto_submit`: it gets the text on stdin and prints the text to deliver on
+stdout. Set it in `output`, globally or per profile:
+
+```yaml
+output:
+  filter: {command: [sed, -E, 's/\b(teh|hte)\b/the/g']}
+profiles:
+  notes:
+    shortcut: ctrl+alt+n
+    model: parakeet-tdt-0.6b-v3
+    output: {filter: {command: [~/.config/diktat/notes-filter], timeout_ms: 5000}}
+  chat:
+    shortcut: ctrl+alt+c
+    model: parakeet-tdt-0.6b-v3
+    output: {filter: null}   # no filter for this profile
+```
+
+```sh
+#!/bin/sh
+# ~/.config/diktat/notes-filter: every note starts with a dash, and
+# abbreviations are spelled out.
+printf -- '- '
+sed -e 's/\bASAP\b/as soon as possible/g' -e 's/\bFYI\b/for your information/g'
+```
+
+The filter runs after clean-up and LLM post-processing, as the last step
+before the output, in the order the dictations were made. `command` is the
+program and its arguments, run without a shell; the program is a path
+(absolute or `~/...`) or a name looked up on `PATH`. The text arrives with a
+trailing line break, and stdin is closed after it. The program runs
+with diktat's environment plus `DIKTAT_PROFILE`, the profile's name; what it
+writes to stderr goes to diktat's log. Its output is typed as one line without
+control characters, like an LLM reply; `post_process: {multi_line: true}`
+keeps its line breaks.
+
+If the program cannot be run, exits with an error, takes longer than
+`timeout_ms` (default 3000), prints nothing, prints text that is not UTF-8,
+or prints far more than it got, the text is delivered unfiltered and the log
+says why, without the text. A filter that takes too long is killed together
+with the processes it started. A profile's `output.filter` replaces the
+global one as a whole.
+
+`diktat check` lists each profile's filter and warns when it cannot be run.
+`diktat transcribe FILE -p PROFILE` and `diktat run --dry-run` run the
+filter too, so it can be tried out on a recording; `diktat transcribe
+--no-filter` leaves it out. Under the systemd unit the filter runs like an
+`external_script`: `NoNewPrivileges` keeps it from gaining privileges (no
+`sudo`), the files it creates are private to you (`UMask=0077`), and a
+program name is looked up on the service's `PATH`, which may differ from
+your shell's; give the full path when in doubt.
+
 ### Other models
 
 whisper.cpp `.bin` and GGUF models on Hugging Face that are not in the catalog,
@@ -374,7 +434,7 @@ catalog is rejected.
 | `diktat check` | Validate configuration and environment |
 | `diktat models list [--all] / download [ID...] / remove ID / path` | Model management |
 | `diktat devices` | Audio and compute devices |
-| `diktat transcribe FILE [-p PROFILE]` | Run a WAV file through a profile |
+| `diktat transcribe FILE [-p PROFILE] [--no-filter]` | Run a WAV file through a profile |
 | `diktat record FILE [--secs N]` | Microphone test |
 | `diktat example-config` | Print the annotated example configuration |
 
@@ -403,8 +463,9 @@ shortcut, audio feedback, language selection and translate-to-English, custom
 words, filler-word removal (per language, also of held sounds such as
 "Ummm") and collapse of repeated words, long-recording chunking, model unload
 timeout, paste methods, clipboard handling, auto-submit, trailing space,
-external script, LLM post-processing, pasting or copying the last transcript
-again, SIGUSR2 and command-line control, transcribing a WAV file and listing
+external script, a hook that rewrites the text before it is pasted (the
+[text filter](#text-filter)), LLM post-processing, pasting or copying the
+last transcript again, SIGUSR2 and command-line control, transcribing a WAV file and listing
 devices from the command line.
 
 Added: profiles (a model, language, post-processing prompt and output method
@@ -431,8 +492,6 @@ Not included:
   them, with a warning).
 - Dropping a transcript that only reads back the custom words or holds only
   punctuation.
-- A transcription hook that rewrites the text before it is pasted
-  (`external_script` replaces the paste instead).
 - Muting the system audio output while recording.
 - Keeping the microphone open between recordings (diktat opens it at every
   start; `vad.padding_ms` keeps audio before the speech, like Handy's VAD
@@ -500,7 +559,7 @@ no physical GPU and does not cover ROCm.
 | `coordinator` | Activation state machine |
 | `audio`, `speech` | Capture, tones, resampling, VAD segment handling |
 | `engine`, `catalog` | transcribe.cpp, model cache, catalog and downloads |
-| `text`, `llm`, `output` | Clean-up, post-processing, delivery |
+| `text`, `llm`, `filter`, `output` | Clean-up, post-processing, text filter, delivery |
 | `pipeline`, `daemon`, `control` | Job flow, main loop, control socket |
 | `status` | State file and signal for status bars |
 

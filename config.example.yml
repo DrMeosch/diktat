@@ -159,6 +159,20 @@ output:
   auto_submit: off          # off | enter | ctrl_enter
   append_trailing_space: false
   script: null
+  # A program the text goes through after clean-up and post-processing,
+  # before it is delivered: it gets the text on stdin (with line breaks only
+  # under `post_process: {multi_line: true}`, then a final line break) and
+  # prints the text to deliver on stdout. It runs without a shell, with the
+  # profile's name in $DIKTAT_PROFILE. Its output is typed as one line, or
+  # with its line breaks under `post_process: {multi_line: true}`.
+  # When it cannot run, fails, takes longer than timeout_ms, prints nothing
+  # or far more than it got, the text is delivered unfiltered. A profile's
+  # `output.filter` replaces this one; `filter: null` there turns it off.
+  #   filter:
+  #     command: [sed, -e, 's/teh/the/g']  # program (a path, ~/..., or a name
+  #                                        # on PATH) and its arguments
+  #     timeout_ms: 3000
+  filter: null
   # Keep the last transcript for `diktat last`, which delivers it again with
   # the profile's own output, else this one. It is kept in
   # $XDG_RUNTIME_DIR/diktat/last (private, in memory: gone after logout or
@@ -175,7 +189,7 @@ status:
                             # (~/.local/state/diktat/status without it)
   icons:
     recording: "🎤"
-    transcribing: "⏳"      # also while queued, post-processed and typed
+    transcribing: "⏳"      # also while queued, post-processed, filtered and typed
     error: "⚠"              # a failed transcription or microphone
     idle: ""                # empty: the block disappears
   error_secs: 3             # how long the error icon stays
