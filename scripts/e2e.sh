@@ -9,11 +9,15 @@
 # the speech engine, the control socket, SIGUSR2, the external-script output,
 # the text filter that rewrites one profile's text before that output,
 # the status file and signal for status bars, the last transcript delivered
-# again after a restart of the daemon (`diktat last`), and the shutdown.
+# again after a restart of the daemon (`diktat last`), the warnings for a
+# microphone that delivers only digital silence or whose source is muted, and
+# the shutdown.
 #
 # What is simulated: the microphone is a PulseAudio null sink whose monitor is
 # the default recording device, and tests/fixtures/jfk.wav is played into it
-# in real time. Shortcuts are replaced by the control socket and SIGUSR2,
+# in real time. A microphone that delivers digital silence is a recording of
+# zeros played into it, and a quiet room is low noise. scripts/pipewire-e2e.sh runs the microphone part on
+# PipeWire. Shortcuts are replaced by the control socket and SIGUSR2,
 # because they need an X server (`cargo test --test x11` covers them on Xvfb).
 # The status bar is a script that counts the signals it gets.
 #
@@ -227,14 +231,34 @@ status:
   signal_process: diktat-e2e-bar
 EOF
 run cat "$XDG_CONFIG_HOME/diktat/config.yml"
+# Digital silence, as a muted microphone delivers it.
+python3 -c '
+import sys, wave
+with wave.open(sys.argv[1], "wb") as w:
+    w.setnchannels(1)
+    w.setsampwidth(2)
+    w.setframerate(16000)
+    w.writeframes(bytes(2 * 16000 * int(sys.argv[2])))
+' "$work/zeros.wav" 4
 run "$bin" --version
+paplay --device=diktat_mic "$work/zeros.wav" &
+player=$!
+sleep 0.5
 run "$bin" check | tee "$work/check.txt"
+wait "$player"
 if grep -F "profile signal filters the text with \`$work/filter.sh\`" "$work/check.txt" >/dev/null &&
     ! grep -F 'profile socket filters' "$work/check.txt" >/dev/null &&
     ! grep -F 'cannot run' "$work/check.txt" >/dev/null; then
     pass "check reports the text filter of profile signal only"
 else
     fail "check does not report the text filter of profile signal alone"
+fi
+# The virtual microphone plays zeros: check records digital silence.
+if grep -F 'microphone: Default Audio Device (the system default)' "$work/check.txt" >/dev/null &&
+    grep -F 'delivered only digital silence' "$work/check.txt" >/dev/null; then
+    pass "check names the microphone and warns that it records digital silence"
+else
+    fail "check does not name the microphone or warn about its digital silence"
 fi
 
 # ---------------------------------------------------------------------------
@@ -296,6 +320,16 @@ with wave.open(sys.argv[1], "wb") as w:
     w.setframerate(16000)
     w.writeframes(bytes(2 * 16000 * 3))
 ' "$work/silence.wav"
+# A quiet room: noise about 66 dB below full scale, no speech.
+python3 -c '
+import random, struct, sys, wave
+random.seed(7)
+with wave.open(sys.argv[1], "wb") as w:
+    w.setnchannels(1)
+    w.setsampwidth(2)
+    w.setframerate(16000)
+    w.writeframes(b"".join(struct.pack("<h", random.randint(-16, 16)) for _ in range(16000 * 3)))
+' "$work/room.wav"
 run "$bin" transcribe "$work/silence.wav" -p socket | tee "$work/transcribe-silence.txt"
 if [ -s "$work/transcribe-silence.txt" ]; then
     fail "transcribe printed text for three seconds of silence"
@@ -310,7 +344,7 @@ paplay --device=diktat_mic "$wav" &
 player=$!
 run "$bin" record "$work/record.wav" --secs 3 | tee "$work/record.txt"
 wait "$player"
-if grep -F 'nearly silent' "$work/record.txt" >/dev/null; then
+if grep -E 'nearly silent|digital silence' "$work/record.txt" >/dev/null; then
     fail "record captured silence although the recording was playing"
 else
     pass "record captured audio from the virtual microphone"
@@ -400,15 +434,19 @@ else
     fail "the text filter ran $(filter_runs) times, expected 2 (transcribe and the dictation)"
 fi
 
-step "toggle, with a recording that contains no speech"
+step "toggle, with a recording of a quiet room"
 run "$bin" toggle socket
+paplay --device=diktat_mic "$work/room.wav" &
+player=$!
 sleep 2
 run "$bin" toggle
+wait "$player"
 wait_idle
-if grep -F '[socket] no speech detected' "$daemon_log" >/dev/null && [ "$(typed_lines)" -eq 2 ]; then
-    pass "silence was dropped and nothing was typed"
+if grep -F '[socket] no speech detected' "$daemon_log" >/dev/null &&
+    ! grep -F 'digital silence' "$daemon_log" >/dev/null && [ "$(typed_lines)" -eq 2 ]; then
+    pass "a quiet room was transcribed to no speech and nothing was typed"
 else
-    fail "a silent recording was not dropped"
+    fail "a recording of a quiet room was not dropped as no speech"
 fi
 
 step "cancel"
@@ -426,13 +464,50 @@ else
     fail "cancel left state $(status_field state) and $(typed_lines) typed lines"
 fi
 
+step "toggle, with a microphone that delivers digital silence"
+paplay --device=diktat_mic "$work/zeros.wav" &
+player=$!
+sleep 0.5
+run "$bin" toggle socket
+sleep 2
+signals=$(bar_signals)
+run "$bin" toggle
+wait "$player"
+if grep -F "[socket] the microphone \`Default Audio Device\` delivered only digital silence" "$daemon_log" >/dev/null &&
+    [ "$(status_field pending_jobs)" = 0 ] && [ "$(typed_lines)" -eq 2 ]; then
+    pass "digital silence was reported as a microphone problem, not transcribed"
+else
+    fail "digital silence was not reported as a microphone problem"
+fi
+bar_shows ERR "$signals"
+# The error icon stays for status.error_secs (3 s); the next error must show anew.
+deadline=$((SECONDS + 10))
+until [ "$(bar_text)" = IDLE ]; do
+    [ "$SECONDS" -lt "$deadline" ] || { fail "the error icon stayed for more than 10 s"; break; }
+    sleep 0.2
+done
+
+step "start, with the default source muted"
+run pactl set-source-mute diktat_mic.monitor 1
+signals=$(bar_signals)
+run "$bin" start socket
+run pactl set-source-mute diktat_mic.monitor 0
+if [ "$(status_field state)" = idle ] &&
+    grep -F "[socket] cannot record: microphone \`Default Audio Device\`: the default source of the sound server is muted; unmute it with \`wpctl set-mute @DEFAULT_AUDIO_SOURCE@ 0\` or \`pactl set-source-mute @DEFAULT_SOURCE@ 0\`" "$daemon_log" >/dev/null; then
+    pass "a muted source was refused at the start, with the command that unmutes it"
+else
+    fail "a muted source was not refused at the start with the command that unmutes it"
+fi
+bar_shows ERR "$signals"
+
 step "status and saved recordings"
 run "$bin" status
 [ "$(status_field completed)" = 2 ] || fail "status counts $(status_field completed) completed dictations, expected 2"
 [ "$(status_field failed)" = 0 ] || fail "status counts $(status_field failed) failed dictations"
 run ls -l "$work/audio"
 saved=$(find "$work/audio" -name '*.wav' | wc -l)
-[ "$saved" -eq 3 ] || fail "--save-audio kept $saved recordings, expected 3 (two dictations and the silent one)"
+[ "$saved" -eq 4 ] ||
+    fail "--save-audio kept $saved recordings, expected 4 (two dictations, the quiet room and the digital silence)"
 shared=$(find "$work/audio" -name '*.wav' -perm /077 | wc -l)
 [ "$shared" -eq 0 ] || fail "$shared saved recordings can be read by other users"
 

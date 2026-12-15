@@ -281,6 +281,13 @@ fn tap(conn: &RustConnection, key: u8) {
     up(conn, key);
 }
 
+/// The log line of a recording of `profile` that stopped. The null device
+/// records digital silence, which the daemon reports instead of
+/// transcribing it, under the profile the recording ended with.
+fn stopped(profile: &str) -> String {
+    format!("[{profile}] the microphone `Discard all samples")
+}
+
 /// Three push-to-talk profiles on chords that share keys, a toggle
 /// profile and a cancel button. Shortcuts come from this configuration only.
 fn config(dir: &Path) -> String {
@@ -338,7 +345,7 @@ fn chords_drive_their_own_profiles(altgr: bool) {
     d.keeps_recording("english", HOLD);
     up(&conn, RIGHT_CTRL);
     d.wait_recording(None);
-    d.logged("[english] recorded", 1);
+    d.logged(&stopped("english"), 1);
 
     // Right alt joining while right ctrl is held: the recording is German,
     // and releasing right alt ends it.
@@ -359,7 +366,7 @@ fn chords_drive_their_own_profiles(altgr: bool) {
     up(&conn, RIGHT_CTRL);
     d.wait_recording(None);
     up(&conn, RIGHT_ALT);
-    d.logged("[german] recorded", 2);
+    d.logged(&stopped("german"), 2);
     d.logged("taken over from english", 1);
 
     // Right alt alone starts nothing; with m it is Spanish.
@@ -372,7 +379,7 @@ fn chords_drive_their_own_profiles(altgr: bool) {
     up(&conn, M);
     d.wait_recording(None);
     up(&conn, RIGHT_ALT);
-    d.logged("[spanish] recorded", 1);
+    d.logged(&stopped("spanish"), 1);
 
     // With CapsLock and NumLock on the shortcuts still work.
     for lock in [CAPS_LOCK, NUM_LOCK] {
@@ -390,8 +397,8 @@ fn chords_drive_their_own_profiles(altgr: bool) {
     }
     tap(&conn, CAPS_LOCK);
     tap(&conn, NUM_LOCK);
-    d.logged("[english] recorded", 3);
-    d.logged("[spanish] recorded", 3);
+    d.logged(&stopped("english"), 3);
+    d.logged(&stopped("spanish"), 3);
 
     // A tap starts a toggle profile and the next one stops it; the cancel
     // shortcut is a mouse button.
@@ -400,14 +407,14 @@ fn chords_drive_their_own_profiles(altgr: bool) {
     d.keeps_recording("notes", HOLD);
     tap(&conn, F8);
     d.wait_recording(None);
-    d.logged("[notes] recorded", 1);
+    d.logged(&stopped("notes"), 1);
     tap(&conn, F8);
     d.wait_recording(Some("notes"));
     fake(&conn, BUTTON_PRESS, MOUSE5);
     fake(&conn, BUTTON_RELEASE, MOUSE5);
     d.wait_recording(None);
     d.logged("[notes] recording cancelled", 1);
-    d.logged("[notes] recorded", 1);
+    d.logged(&stopped("notes"), 1);
 }
 
 #[test]

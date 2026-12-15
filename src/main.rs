@@ -2,7 +2,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
@@ -428,6 +428,7 @@ fn check(cli: &Cli) -> Result<ExitCode> {
         (true, Some(file)) => println!("last transcript: kept in {}", file.display()),
         (true, None) => println!("last transcript: kept in memory (XDG_RUNTIME_DIR is not set)"),
     }
+    check_microphone(resolved.config.audio.input_device.as_deref(), &mut warnings);
     for p in &resolved.profiles {
         if let Some(host) = p.post_process.as_ref().and_then(|pp| pp.remote_host()) {
             println!("profile {} sends transcripts to {host}", p.name);
@@ -511,6 +512,51 @@ fn check(cli: &Cli) -> Result<ExitCode> {
         println!("warning: {w}");
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// How much audio `diktat check` records to see whether the microphone
+/// delivers sound, and how long it waits for that much at most (a stream may
+/// start slowly).
+const MICROPHONE_PROBE: Duration = Duration::from_millis(500);
+const MICROPHONE_PROBE_WAIT: Duration = Duration::from_secs(3);
+
+/// Name the microphone dictation records from (`audio.input_device`, or the
+/// system default), and warn when it would record only silence: its source
+/// is muted or at zero volume, or a short recording is digital silence.
+fn check_microphone(input: Option<&str>, warnings: &mut Vec<String>) {
+    let (name, silenced) = match audio::input_device(input) {
+        Ok(found) => found,
+        Err(e) => {
+            warnings.push(format!("microphone: {e:#}"));
+            return;
+        }
+    };
+    match input
+        .map(str::trim)
+        .filter(|i| !i.is_empty() && *i != "default")
+    {
+        Some(input) => println!("microphone: {name} (audio.input_device: {input})"),
+        None => println!("microphone: {name} (the system default)"),
+    }
+    if let Some(source) = silenced {
+        warnings.push(format!("microphone `{name}`: {source}"));
+        return;
+    }
+    let mut recorder = Recorder::new(input.map(str::to_string));
+    if let Err(e) = recorder.start() {
+        warnings.push(format!("cannot record from the microphone: {e:#}"));
+        return;
+    }
+    let wanted = (MICROPHONE_PROBE.as_secs_f64() * f64::from(MODEL_RATE)) as usize;
+    let started = Instant::now();
+    let mut got = 0;
+    while got < wanted && started.elapsed() < MICROPHONE_PROBE_WAIT {
+        std::thread::sleep(Duration::from_millis(50));
+        got += recorder.take_new().len();
+    }
+    if audio::is_digital_silence(&recorder.stop()) {
+        warnings.push(recorder.silence_report());
+    }
 }
 
 /// Whether users other than the owner may read `path`.
@@ -775,7 +821,9 @@ fn record(cli: &Cli, file: &Path, secs: u64) -> Result<()> {
         peak,
         rms
     );
-    if peak < 0.01 {
+    if audio::is_digital_silence(&samples) {
+        println!("warning: {}", recorder.silence_report());
+    } else if peak < 0.01 {
         println!(
             "warning: the recording is nearly silent; check the microphone (`diktat devices`)"
         );

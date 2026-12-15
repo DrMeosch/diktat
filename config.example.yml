@@ -82,7 +82,12 @@ hotkeys:
   cancel: null        # e.g. ctrl+escape: discard the recording / pending transcriptions
 
 audio:
-  input_device: null        # substring of a name from `diktat devices`; null = default
+  # Substring of a microphone name from `diktat devices`, looked up at each
+  # recording start; null = the system default (on PipeWire and PulseAudio the
+  # sound server's default source). A recording from a default source that is
+  # muted or at volume 0 is refused with the command that fixes it, and one
+  # that delivers only digital silence is reported instead of transcribed.
+  input_device: null
   max_recording_secs: 300   # a recording is stopped and transcribed after this long
   extra_recording_ms: 120   # keep recording briefly after the stop so endings are not cut
   feedback:

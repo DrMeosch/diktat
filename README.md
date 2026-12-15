@@ -75,7 +75,9 @@ and device in the model load log.
 
    `diktat check` validates the file and reports missing models and tools,
    models that cannot use a profile's custom words, the machines profiles send
-   transcripts to, and an API key other users can read.
+   transcripts to, an API key other users can read, and the microphone it
+   records from, with a warning when that records nothing (see
+   [Troubleshooting](#troubleshooting)).
    [`config.example.yml`](config.example.yml) documents every option with its
    default.
 
@@ -450,7 +452,9 @@ user running the daemon can use its socket.
 | Shortcut does nothing | `diktat status` says whether the shortcuts are registered; `diktat run --debug` logs `shortcut down`. If another program registered the shortcut first, pick another one. |
 | "DISPLAY is not set" under systemd | `systemctl --user import-environment DISPLAY XAUTHORITY`, then restart the service |
 | Nothing is typed | `xdotool` installed? Try `--dry-run` to see whether text was recognized |
-| "no speech detected" | `diktat record t.wav` and listen; pick `audio.input_device`; lower `vad.threshold` |
+| "the default source ... is muted" or "... is 0" | The sound server's default source is muted or at zero volume, which can happen without you noticing (a microphone mute key, a saved mixer state, a new audio route). `wpctl get-volume @DEFAULT_AUDIO_SOURCE@` or `pactl get-source-mute @DEFAULT_SOURCE@` shows it; `wpctl set-mute @DEFAULT_AUDIO_SOURCE@ 0` or `pactl set-source-mute @DEFAULT_SOURCE@ 0` unmutes it. diktat checks this at every recording start and never changes it itself. |
+| "the microphone ... delivered only digital silence" | The microphone recorded exact zeros: muted (see above, or a mute switch elsewhere) or not the one you speak into. `diktat devices` lists the microphones; pick one with `audio.input_device`. `diktat check` makes a short test recording. |
+| "no speech detected" | The microphone records sound, but voice activity detection found no speech in it: `diktat record t.wav` and listen; pick `audio.input_device`; lower `vad.threshold` |
 | Old clipboard content is pasted | Raise `output.paste_delay_after_ms` |
 | Text appears twice or keys stick | Set `output.clear_modifiers: false`, or use `output.method: direct` |
 | First dictation after a pause is slow | The model was unloaded: raise `models.unload_after_secs` (0 = never), `models.max_loaded`, or add the profile to `models.preload` |
@@ -477,9 +481,8 @@ Not included:
 
 - GUI, tray, overlay and updater.
 - Transcript history (`diktat last` delivers only the last transcript again).
-- Desktop notifications for errors (diktat plays the error tone and logs the
-  cause), and a warning that the microphone sends only silence (diktat
-  reports such a recording as no speech).
+- Desktop notifications for errors (diktat plays the error tone, shows the
+  error icon in the status bar and logs the cause).
 - A live preview of the text while you speak, and streaming models (diktat
   decodes long dictations in chunks while you speak, but types the text after
   the stop).
@@ -521,6 +524,7 @@ cargo test                     # unit and integration tests
 make lint                      # rustfmt + clippy
 DIKTAT_TEST_MODEL=/path/to/model.gguf cargo test --test engine   # with real speech-to-text
 scripts/e2e.sh                 # the release binary end to end, see below
+scripts/pipewire-e2e.sh        # the microphone path of the release binary on PipeWire
 scripts/vulkan-e2e.sh          # a `--features vulkan` release binary: Vulkan against CPU
 ```
 
@@ -534,9 +538,18 @@ the speech-to-text tests run when `DIKTAT_TEST_MODEL` points to a model file.
 a sound card: it downloads two small models, plays the test recording into a
 PulseAudio null sink that serves as the microphone, drives the daemon through
 the control socket and `SIGUSR2`, and checks the text an external script
-receives. It needs `pulseaudio`, `pactl`, `paplay`, `python3`, the ALSA
+receives and the warnings for a muted or silent microphone. It needs `pulseaudio`, `pactl`, `paplay`, `python3`, the ALSA
 PulseAudio plugin and network access; everything it writes stays in a temporary
 directory.
+
+[`scripts/pipewire-e2e.sh`](scripts/pipewire-e2e.sh) does the same for the
+microphone on PipeWire, in a private PipeWire session: through the ALSA
+default device of pipewire-alsa and of the ALSA PulseAudio plugin it records
+the test recording, refuses a muted source or one at volume 0, warns about a
+source that delivers digital silence, and dictates through the daemon. It
+needs `pipewire`, `wireplumber`, `pipewire-pulse`, `pipewire-alsa`, `pactl`,
+`paplay`, `dbus-daemon`, the ALSA PulseAudio and JACK plugins, `libjack` and
+network access.
 
 [`scripts/vulkan-e2e.sh`](scripts/vulkan-e2e.sh) downloads the models and
 compares Vulkan transcription with a CPU reference. To run it without a GPU,
@@ -547,7 +560,8 @@ script for the driver fallback checks and known lavapipe precision limits.
 Pull requests and pushes to main are checked by
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) on GitHub Actions: rustfmt,
 Clippy and tests for CPU and Vulkan, Vulkan inference on lavapipe,
-`scripts/e2e.sh` and the speech-to-text tests with real models, and
+`scripts/e2e.sh`, `scripts/pipewire-e2e.sh` and the speech-to-text tests with
+real models, and
 `cargo audit`. The CUDA job runs Clippy, builds all targets and checks that
 the binary links to the CUDA runtime and cuBLAS without executing it. CI has
 no physical GPU and does not cover ROCm.
