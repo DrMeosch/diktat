@@ -16,8 +16,11 @@
 # The jobs run only in DrMeosch/diktat (the `if` of each job), not in forks or copies of the repository.
 # The toolchain is pinned (RUSTUP_TOOLCHAIN) so that a new clippy release cannot fail an unrelated pull request; raise
 # it on purpose. Actions are pinned by commit, the CUDA image by digest, and scripts/ci-cuda.sh installs Rust with a
-# rustup-init of fixed version and checksum. Cargo's registry is cached per job, toolchain and Cargo.lock; the build
-# directory is cached only for the GPU builds, because the CPU engine is built for the CPU it is compiled on and a cached one dies with SIGILL on a different runner CPU. No job uses a secret; the token can only read the repository. Model downloads come from Hugging Face.
+# rustup-init of fixed version and checksum. Cargo's registry is cached per job, toolchain and Cargo.lock. The speech
+# engine, the CPU part of the GPU builds included, is compiled for the instruction set of the runner CPU, and an engine
+# from a different runner CPU dies with SIGILL. So the build directory is cached only for the Vulkan builds, and their
+# key also names the instruction set of the runner CPU (CPU_KEY). No job uses a secret; the token can only read the
+# repository. Model downloads come from Hugging Face.
 # A newer push to a pull request cancels its running workflow.
 
 name: CI
@@ -132,6 +135,10 @@ jobs:
           cmake --version | sed -n 1p
           glslc --version | sed -n 1p
           nproc
+      - name: Name the instruction set of the runner CPU, which the engine is built for
+        run: |
+          grep -m1 '^model name' /proc/cpuinfo
+          echo "CPU_KEY=$(grep -m1 '^flags' /proc/cpuinfo | sha256sum | cut -c1-16)" >> "$GITHUB_ENV"
       - name: Cache cargo registry and build directory
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -139,8 +146,8 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             target
-          key: cargo-vulkan-${{ runner.os }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: cargo-vulkan-${{ runner.os }}-${{ env.RUSTUP_TOOLCHAIN }}-
+          key: cargo-vulkan-${{ runner.os }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ env.CPU_KEY }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-vulkan-${{ runner.os }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ env.CPU_KEY }}-
       - run: cargo clippy --all-targets --locked --features vulkan -- -D warnings
       - run: cargo build --locked --features vulkan
       - run: cargo test --locked --features vulkan
@@ -173,6 +180,10 @@ jobs:
           cmake --version | sed -n 1p
           nproc
           vulkaninfo --summary
+      - name: Name the instruction set of the runner CPU, which the engine is built for
+        run: |
+          grep -m1 '^model name' /proc/cpuinfo
+          echo "CPU_KEY=$(grep -m1 '^flags' /proc/cpuinfo | sha256sum | cut -c1-16)" >> "$GITHUB_ENV"
       - name: Cache cargo registry and build directory
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -180,8 +191,8 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             target
-          key: cargo-vulkan-release-${{ runner.os }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: cargo-vulkan-release-${{ runner.os }}-${{ env.RUSTUP_TOOLCHAIN }}-
+          key: cargo-vulkan-release-${{ runner.os }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ env.CPU_KEY }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-vulkan-release-${{ runner.os }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ env.CPU_KEY }}-
       - run: cargo build --release --locked --features vulkan
       - name: Speech-to-text on lavapipe (scripts/vulkan-e2e.sh)
         run: scripts/vulkan-e2e.sh target/release/diktat
