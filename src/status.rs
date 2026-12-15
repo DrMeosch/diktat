@@ -126,7 +126,13 @@ impl StatusBar {
         let Some(file) = &self.file else {
             return;
         };
-        let written = write_atomic(file, text)
+        // An empty text is an empty file, so the bar shows nothing.
+        let line = if text.is_empty() {
+            String::new()
+        } else {
+            format!("{text}\n")
+        };
+        let written = write_atomic(file, line.as_bytes())
             .map_err(|e| format!("cannot write the status file {}: {e}", file.display()));
         self.after_write(written);
         self.notify();
@@ -184,10 +190,10 @@ impl Drop for StatusBar {
     }
 }
 
-/// Replace `path` with `text` as one line (an empty file for an empty
-/// text), so that a reader sees the old or the new content, never a part.
-/// A missing directory is created private (mode 0700), the file is 0600.
-fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+/// Replace `path` with `contents`, so that a reader sees the old or the new
+/// content, never a part. A missing directory is created private (mode
+/// 0700), the file is 0600.
+pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
         return Err(std::io::Error::other("not a file path"));
@@ -208,14 +214,7 @@ fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
         .create_new(true)
         .mode(0o600)
         .open(&temporary)
-        .and_then(|mut file| {
-            let line = if text.is_empty() {
-                String::new()
-            } else {
-                format!("{text}\n")
-            };
-            file.write_all(line.as_bytes())
-        })
+        .and_then(|mut file| file.write_all(contents))
         .and_then(|()| std::fs::rename(&temporary, path));
     if written.is_err() {
         let _ = std::fs::remove_file(&temporary);
@@ -399,13 +398,12 @@ mod tests {
     fn the_file_is_replaced_whole_and_private() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("run/diktat/status");
-        write_atomic(&file, "REC").unwrap();
+        write_atomic(&file, b"REC\n").unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "REC\n");
         assert_eq!(mode(&file), 0o600);
         assert_eq!(mode(file.parent().unwrap()), 0o700);
         assert_eq!(mode(&dir.path().join("run")), 0o700);
-        // Empty text: an empty file, so the bar shows nothing.
-        write_atomic(&file, "").unwrap();
+        write_atomic(&file, b"").unwrap();
         assert_eq!(std::fs::read(&file).unwrap(), b"");
         // A stale file of another mode is replaced, not rewritten in place;
         // so is a temporary file left by a crash.
@@ -413,7 +411,7 @@ mod tests {
         let leftover = file.with_file_name(".status.tmp");
         std::fs::write(&leftover, "garbage that is longer").unwrap();
         std::fs::set_permissions(&leftover, std::fs::Permissions::from_mode(0o644)).unwrap();
-        write_atomic(&file, "BUSY").unwrap();
+        write_atomic(&file, b"BUSY\n").unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "BUSY\n");
         assert_eq!(mode(&file), 0o600);
         let names: Vec<_> = std::fs::read_dir(file.parent().unwrap())
@@ -441,6 +439,14 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "REC\n");
         drop(bar);
         assert!(!file.exists());
+
+        // An empty icon: an empty file, so the bar shows nothing.
+        let mut c = config.clone();
+        c.icons.idle = String::new();
+        let mut bar = StatusBar::new(&c, &file);
+        bar.show(State::Idle, t);
+        assert_eq!(std::fs::read(&file).unwrap(), b"");
+        drop(bar);
 
         // Switched off: nothing is written or removed.
         std::fs::write(&file, "old\n").unwrap();

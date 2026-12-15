@@ -175,6 +175,7 @@ diktat start [profile]
 diktat stop
 diktat cancel
 diktat status [--json]
+diktat last [--print | --copy]  # deliver the last transcript again
 pkill -USR2 -x diktat      # toggle the default profile, like Handy
 ```
 
@@ -213,6 +214,24 @@ Paste methods pass the text through the clipboard, so clipboard history tools
 (Klipper, CopyQ, GPaste, ...) see every dictation; use `direct` for sensitive
 text. A password that a password manager put on the clipboard is not restored
 as ordinary text; the clipboard is emptied after the paste instead.
+
+`diktat last` delivers the last transcript again, for example into the right
+window after a dictation went to the wrong one: bound to a key in the window
+manager, it pastes into the window focused now. It uses the output of the
+profile the transcript came from when that profile sets its own `output`, and
+the global `output` section otherwise (also when the profile is gone from the
+configuration), with the same paste keys, clipboard handling and `auto_submit`
+as a dictation. With `stdout` the text is printed by `diktat last` itself;
+`--print` prints it and `--copy` copies it to the clipboard instead. A daemon
+started with `--dry-run` prints it too.
+
+The last transcript is the text as it was delivered, after clean-up and
+post-processing. A recording without speech, a cancelled or failed dictation
+and `diktat transcribe` do not replace it. It is kept in
+`$XDG_RUNTIME_DIR/diktat/last`, readable only by you and held in memory: it
+survives a restart of the daemon, not a logout or reboot. Without
+`XDG_RUNTIME_DIR` it is kept in the daemon's memory only, never on disk.
+`output.keep_last: false` keeps nothing.
 
 X11 is the supported display server. Shortcuts and `xdotool` need an X11
 session (under XWayland, shortcuts only fire while an X11 window has focus).
@@ -350,6 +369,7 @@ catalog is rejected.
 | --- | --- |
 | `diktat run [--debug] [--dry-run] [--save-audio DIR]` | The daemon |
 | `diktat toggle / start / stop / cancel / status` | Control a running daemon |
+| `diktat last [--print \| --copy]` | Deliver the last transcript again |
 | `diktat check` | Validate configuration and environment |
 | `diktat models list [--all] / download [ID...] / remove ID / path` | Model management |
 | `diktat devices` | Audio and compute devices |
@@ -382,8 +402,9 @@ shortcut, audio feedback, language selection and translate-to-English, custom
 words, filler-word removal (per language, also of held sounds such as
 "Ummm") and collapse of repeated words, long-recording chunking, model unload
 timeout, paste methods, clipboard handling, auto-submit, trailing space,
-external script, LLM post-processing, SIGUSR2 and command-line control,
-transcribing a WAV file and listing devices from the command line.
+external script, LLM post-processing, pasting or copying the last transcript
+again, SIGUSR2 and command-line control, transcribing a WAV file and listing
+devices from the command line.
 
 Added: profiles (a model, language, post-processing prompt and output method
 per shortcut), several models kept loaded at once, queued transcriptions, long
@@ -393,7 +414,7 @@ and `record`, and the state as an icon for status bars such as dwmblocks.
 Not included:
 
 - GUI, tray, overlay and updater.
-- Transcript history, and copying or re-pasting the last transcript.
+- Transcript history (`diktat last` delivers only the last transcript again).
 - Desktop notifications for errors (diktat plays the error tone and logs the
   cause), and a warning that the microphone sends only silence (diktat
   reports such a recording as no speech).

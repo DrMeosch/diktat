@@ -16,6 +16,7 @@ pub mod coordinator;
 pub mod daemon;
 pub mod engine;
 pub mod hotkey;
+pub mod last;
 pub mod live;
 pub mod llm;
 pub mod output;

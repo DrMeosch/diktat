@@ -379,6 +379,8 @@ pub struct OutputConfig {
     pub append_trailing_space: bool,
     /// Program for `external_script`; receives the text on stdin and the profile name as `$1`.
     pub script: Option<PathBuf>,
+    /// Keep the last transcript delivered for `diktat last` (global only).
+    pub keep_last: bool,
 }
 
 impl Default for OutputConfig {
@@ -393,6 +395,7 @@ impl Default for OutputConfig {
             auto_submit: AutoSubmit::Off,
             append_trailing_space: false,
             script: None,
+            keep_last: true,
         }
     }
 }
@@ -426,6 +429,7 @@ impl OutputConfig {
                 .append_trailing_space
                 .unwrap_or(self.append_trailing_space),
             script: o.script.clone().or_else(|| self.script.clone()),
+            keep_last: self.keep_last,
         }
     }
 }
@@ -815,11 +819,26 @@ pub struct Resolved {
     pub catalog: Catalog,
     /// Where the state for status bars is written (`status.file`).
     pub status_file: PathBuf,
+    /// The global `output` section, with `script` expanded.
+    pub output: OutputConfig,
+    /// Where the last transcript is kept across restarts of the daemon;
+    /// `None` without a runtime directory (then it is kept in memory only).
+    pub last_file: Option<PathBuf>,
 }
 
 impl Resolved {
     pub fn profile(&self, name: &str) -> Option<&Profile> {
         self.profiles.iter().find(|p| p.name == name)
+    }
+
+    /// The output `diktat last` delivers a transcript of `profile` with: the
+    /// profile's own when it overrides the global `output` section, else the
+    /// global one (also for a profile that is no longer configured).
+    pub fn last_output(&self, profile: &str) -> &OutputConfig {
+        match (self.config.profiles.get(profile), self.profile(profile)) {
+            (Some(own), Some(resolved)) if own.output.is_some() => &resolved.output,
+            _ => &self.output,
+        }
     }
 }
 
@@ -915,10 +934,7 @@ impl Config {
             if output.method == OutputMethod::ExternalScript && output.script.is_none() {
                 bail!("{ctx}: output method `external_script` needs `output.script`");
             }
-            let output = OutputConfig {
-                script: output.script.as_deref().map(expand_tilde),
-                ..output
-            };
+            let output = expand_script(output);
 
             profiles.push(Profile {
                 name: name.clone(),
@@ -970,6 +986,7 @@ impl Config {
             }
             None => default_status_path(env),
         };
+        let output = expand_script(self.output.clone());
 
         Ok(Resolved {
             config: self,
@@ -979,6 +996,8 @@ impl Config {
             models_dir,
             catalog,
             status_file,
+            output,
+            last_file: default_last_path(env),
         })
     }
 
@@ -1129,6 +1148,24 @@ pub fn default_socket_path(env: &dyn Fn(&str) -> Option<String>) -> PathBuf {
             .join("diktat")
             .join("diktat.sock"),
     }
+}
+
+/// `output.script` with `~/` expanded.
+fn expand_script(output: OutputConfig) -> OutputConfig {
+    OutputConfig {
+        script: output.script.as_deref().map(expand_tilde),
+        ..output
+    }
+}
+
+/// The last transcript, for `diktat last`: `$XDG_RUNTIME_DIR/diktat/last`.
+/// The runtime directory is in memory and private to the user, so the
+/// transcript is gone after logout or reboot. Without one there is no such
+/// place: the transcript must never reach a disk.
+pub fn default_last_path(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    env("XDG_RUNTIME_DIR")
+        .filter(|d| d.starts_with('/'))
+        .map(|dir| PathBuf::from(dir).join("diktat").join("last"))
 }
 
 /// Status file for bars: `$XDG_RUNTIME_DIR/diktat/status`, or without a
@@ -1391,6 +1428,61 @@ profiles:
         assert_eq!(r.status_file, Path::new("/run/bar/diktat"));
         let err = resolve(&format!("{MINIMAL}status: {{file: bar/diktat}}\n")).unwrap_err();
         assert!(format!("{err:#}").contains("status.file"), "{err:#}");
+    }
+
+    #[test]
+    fn the_last_transcript_is_kept_in_the_runtime_directory_or_nowhere_on_disk() {
+        let runtime = |k: &str| (k == "XDG_RUNTIME_DIR").then(|| "/run/user/1000".to_string());
+        assert_eq!(
+            default_last_path(&runtime).as_deref(),
+            Some(Path::new("/run/user/1000/diktat/last"))
+        );
+        let r = Config::from_yaml(MINIMAL)
+            .unwrap()
+            .resolve_with(&runtime)
+            .unwrap();
+        assert_eq!(r.last_file, default_last_path(&runtime));
+        assert_eq!(
+            r.last_file.as_deref().unwrap().parent(),
+            r.status_file.parent()
+        );
+        // Without a runtime directory, also with a relative one, there is no
+        // place for it: the fallback of the socket is on disk.
+        for vars in [
+            &[("HOME", "/home/me"), ("XDG_RUNTIME_DIR", "rel")][..],
+            &[("HOME", "/home/me"), ("XDG_STATE_HOME", "/state")][..],
+        ] {
+            let env = |k: &str| {
+                vars.iter()
+                    .find(|(name, _)| *name == k)
+                    .map(|(_, v)| v.to_string())
+            };
+            assert_eq!(default_last_path(&env), None, "{vars:?}");
+        }
+    }
+
+    #[test]
+    fn last_uses_a_profiles_own_output_or_the_global_one() {
+        let r = resolve(
+            "output:\n  method: ctrl_shift_v\n  script: ~/bin/out\n  keep_last: false\n\
+             profiles:\n  own:\n    model: x\n    output: {method: direct}\n\
+             \x20 plain:\n    model: x\n",
+        )
+        .unwrap();
+        assert!(!r.config.output.keep_last);
+        let own = r.last_output("own");
+        assert_eq!(own.method, OutputMethod::Direct);
+        assert_eq!(own, &r.profile("own").unwrap().output);
+        for profile in ["plain", "gone"] {
+            assert_eq!(r.last_output(profile), &r.output, "{profile}");
+            assert_eq!(r.output.method, OutputMethod::CtrlShiftV);
+        }
+        // The global output gets its script expanded like a profile's.
+        assert!(!r.output.script.as_ref().unwrap().starts_with("~"));
+        // Keeping is global: a profile cannot change it.
+        let err =
+            resolve("profiles:\n  a:\n    model: x\n    output: {keep_last: false}\n").unwrap_err();
+        assert!(format!("{err:#}").contains("keep_last"), "{err:#}");
     }
 
     #[test]

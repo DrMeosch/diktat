@@ -6,7 +6,7 @@
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -106,6 +106,18 @@ pub trait TextSink {
 impl<T: TextSink + ?Sized> TextSink for Box<T> {
     fn emit(&mut self, text: &str, output: &OutputConfig, profile: &str) -> Result<()> {
         (**self).emit(text, output, profile)
+    }
+}
+
+/// One output shared by threads, used by one at a time: what one thread
+/// pastes is not mixed up with what another does.
+impl<T: TextSink + ?Sized> TextSink for Arc<Mutex<T>> {
+    fn emit(&mut self, text: &str, output: &OutputConfig, profile: &str) -> Result<()> {
+        // A thread that panicked while delivering left nothing half done
+        // that matters to the next delivery.
+        self.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .emit(text, output, profile)
     }
 }
 

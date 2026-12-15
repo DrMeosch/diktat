@@ -12,11 +12,14 @@ use anyhow::{bail, Context, Result};
 
 use crate::audio::{self, Cue, Microphone, Recorder, MODEL_RATE};
 use crate::catalog::{self, DownloadSource, ModelRef, ResolvedModel};
-use crate::config::{self, FeedbackConfig, Profile, Resolved};
-use crate::control::{self, ControlMessage, ProfileStatus, Request, Response, Status};
+use crate::config::{self, FeedbackConfig, OutputConfig, OutputMethod, Profile, Resolved};
+use crate::control::{
+    self, ControlMessage, LastDelivery, ProfileStatus, Request, Response, Status,
+};
 use crate::coordinator::{Action, Coordinator, Input, ProfileRule};
 use crate::engine::{self, Engine, EngineOptions};
 use crate::hotkey::{HotkeyEvent, Shortcut};
+use crate::last::{Kept, LastTranscript, Transcript};
 use crate::live::{self, LiveRecording};
 use crate::llm::HttpLlm;
 use crate::output::{DesktopSink, StdoutSink};
@@ -512,6 +515,53 @@ impl Feedback {
 }
 
 // ---------------------------------------------------------------------------
+// The last transcript again
+// ---------------------------------------------------------------------------
+
+/// The last transcript, for the desktop: `diktat last` asked for it.
+struct Delivery {
+    transcript: Transcript,
+    output: OutputConfig,
+    /// The answer to `diktat last`, once the text is delivered.
+    reply: Sender<Response>,
+}
+
+/// Deliver what `diktat last` asks for, one after the other, through `sink`,
+/// which the dictations use too.
+fn deliver_all(deliveries: Receiver<Delivery>, mut sink: impl TextSink) {
+    for delivery in deliveries {
+        let response = deliver(&mut sink, &delivery.transcript, &delivery.output);
+        let _ = delivery.reply.send(response);
+    }
+}
+
+fn deliver(sink: &mut impl TextSink, transcript: &Transcript, output: &OutputConfig) -> Response {
+    let mut text = transcript.text.clone();
+    if output.append_trailing_space {
+        text.push(' ');
+    }
+    match sink.emit(&text, output, &transcript.profile) {
+        Ok(()) => {
+            log::info!(
+                "[{}] delivered the last transcript again ({} chars)",
+                transcript.profile,
+                transcript.text.chars().count()
+            );
+            Response::ok(match output.method {
+                OutputMethod::Clipboard => "copied the last transcript to the clipboard",
+                OutputMethod::ExternalScript => "handed the last transcript to output.script",
+                OutputMethod::Direct => "typed the last transcript",
+                _ => "pasted the last transcript",
+            })
+        }
+        Err(e) => {
+            log::error!("cannot deliver the last transcript: {e:#}");
+            Response::error(format!("cannot deliver the last transcript: {e:#}"))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Main loop
 // ---------------------------------------------------------------------------
 
@@ -591,6 +641,16 @@ struct Daemon<M> {
     /// Whether shortcuts work, as `diktat status` shows it.
     shortcuts: String,
     status_bar: StatusBar,
+    /// The last transcript delivered, for `diktat last`.
+    last: LastTranscript,
+    /// The output `diktat last` delivers with, per profile that has its own
+    /// (see [`Resolved::last_output`]); the global one for the others.
+    last_outputs: HashMap<String, OutputConfig>,
+    /// The global `output` section.
+    output: OutputConfig,
+    /// Where `diktat last` sends what goes to the desktop; `None` in a dry
+    /// run, which prints it instead.
+    desktop: Option<Sender<Delivery>>,
 }
 
 impl<M: Microphone> Daemon<M> {
@@ -643,6 +703,13 @@ impl<M: Microphone> Daemon<M> {
             failed: 0,
             shortcuts: "not registered".to_string(),
             status_bar,
+            last: LastTranscript::open(cfg.output.keep_last, resolved.last_file.as_deref()),
+            last_outputs: profiles
+                .iter()
+                .map(|p| (p.name.clone(), resolved.last_output(&p.name).clone()))
+                .collect(),
+            output: resolved.output.clone(),
+            desktop: None,
             profiles,
             models,
             default_profile,
@@ -867,7 +934,10 @@ impl<M: Microphone> Daemon<M> {
     fn report(&mut self, report: JobReport) {
         self.pending.remove(&report.id);
         match report.result {
-            Ok(Outcome::Delivered { .. }) => self.completed += 1,
+            Ok(Outcome::Delivered { text, .. }) => {
+                self.completed += 1;
+                self.last.set(&report.profile, &text);
+            }
             Ok(Outcome::NoSpeech) => log::info!("[{}] no speech detected", report.profile),
             Ok(Outcome::EmptyTranscript) => {
                 log::info!("[{}] the model returned no text", report.profile)
@@ -912,11 +982,18 @@ impl<M: Microphone> Daemon<M> {
             shortcuts: self.shortcuts.clone(),
             completed: self.completed,
             failed: self.failed,
+            last_transcript: match self.last.get() {
+                Kept::Transcript(_) => "kept",
+                Kept::Nothing => "none",
+                Kept::Off => "off",
+            }
+            .to_string(),
         }
     }
 
-    fn control(&mut self, request: Request) -> Response {
-        match request {
+    /// Answer a control request on `reply`.
+    fn control(&mut self, request: Request, reply: Sender<Response>) {
+        let response = match request {
             Request::Toggle { profile } => match self.profile_index(profile.as_deref()) {
                 Ok(i) => {
                     self.input(Input::Toggle { profile: i });
@@ -942,9 +1019,68 @@ impl<M: Microphone> Daemon<M> {
             Request::Status => {
                 let status = self.status();
                 Response {
-                    ok: true,
                     message: status.state.clone(),
                     status: Some(status),
+                    ..Response::ok("")
+                }
+            }
+            Request::Last { how } => return self.last(how, reply),
+        };
+        let _ = reply.send(response);
+    }
+
+    /// `diktat last`: deliver the last transcript again, with the output of
+    /// the profile it came from when that has its own, else the global
+    /// `output` section; or as `how` says.
+    /// What goes to the desktop is delivered by the output thread, which
+    /// answers on `reply` once it is done.
+    fn last(&self, how: LastDelivery, reply: Sender<Response>) {
+        let answer = |response| {
+            let _ = reply.send(response);
+        };
+        let transcript = match self.last.get() {
+            Kept::Transcript(t) => t.clone(),
+            Kept::Nothing => {
+                return answer(Response::error(
+                    "no transcript is kept yet: dictate something first",
+                ))
+            }
+            Kept::Off => {
+                return answer(Response::error(
+                    "the last transcript is not kept (output.keep_last is false)",
+                ))
+            }
+        };
+        let output = self
+            .last_outputs
+            .get(&transcript.profile)
+            .unwrap_or(&self.output)
+            .clone();
+        let output = match how {
+            LastDelivery::Print => return answer(Response::print(transcript.text)),
+            LastDelivery::Copy => OutputConfig {
+                method: OutputMethod::Clipboard,
+                append_trailing_space: false,
+                ..output
+            },
+            LastDelivery::Output => output,
+        };
+        match (output.method, &self.desktop) {
+            (OutputMethod::None, _) => answer(Response::ok(
+                "output.method is none: the last transcript was not delivered",
+            )),
+            // The daemon's stdout is not where the user looks.
+            (OutputMethod::Stdout, _) | (_, None) => answer(Response::print(transcript.text)),
+            (_, Some(desktop)) => {
+                let delivery = Delivery {
+                    transcript,
+                    output,
+                    reply,
+                };
+                if let Err(mpsc::SendError(delivery)) = desktop.send(delivery) {
+                    let _ = delivery
+                        .reply
+                        .send(Response::error("the output of the daemon is gone"));
                 }
             }
         }
@@ -1034,9 +1170,12 @@ pub fn run(resolved: Resolved, options: RunOptions) -> Result<()> {
         log::warn!("{}", config::obsolete_options_message(&obsolete));
     }
 
+    // `diktat last` delivers with the global output what a profile without
+    // an output of its own (or one no longer configured) dictated.
     let needs_x11 = profiles
         .iter()
         .map(|p| p.output.method)
+        .chain(cfg.output.keep_last.then_some(resolved.output.method))
         .any(|method| method.uses_xdotool() || method.uses_clipboard());
     if needs_x11 && !options.dry_run && std::env::var_os("DISPLAY").is_none() {
         log::warn!(
@@ -1068,15 +1207,16 @@ pub fn run(resolved: Resolved, options: RunOptions) -> Result<()> {
         cfg.models.auto_download,
         Duration::from_secs(cfg.models.unload_after_secs),
     );
-    let dry_run = options.dry_run;
     let worker_cancel = cancel.clone();
+    // One output for the dictations and `diktat last`, used by one at a time.
+    let desktop = (!options.dry_run).then(|| Arc::new(Mutex::new(DesktopSink::system())));
+    let worker_desktop = desktop.clone();
     std::thread::Builder::new()
         .name("worker".into())
         .spawn(move || {
-            let sink: Box<dyn TextSink> = if dry_run {
-                Box::new(StdoutSink)
-            } else {
-                Box::new(DesktopSink::system())
+            let sink: Box<dyn TextSink> = match worker_desktop {
+                Some(desktop) => Box::new(desktop),
+                None => Box::new(StdoutSink),
             };
             let pipeline = Pipeline {
                 engine,
@@ -1152,6 +1292,14 @@ pub fn run(resolved: Resolved, options: RunOptions) -> Result<()> {
         StatusBar::new(&cfg.status, &resolved.status_file),
     );
     daemon.shortcuts = shortcut_state;
+    if let Some(desktop) = desktop {
+        let (delivery_tx, delivery_rx) = mpsc::channel::<Delivery>();
+        std::thread::Builder::new()
+            .name("output".into())
+            .spawn(move || deliver_all(delivery_rx, desktop))
+            .context("cannot start output thread")?;
+        daemon.desktop = Some(delivery_tx);
+    }
     // Replaces what a daemon that did not stop cleanly left in the bar.
     daemon.show_status();
 
@@ -1168,9 +1316,7 @@ pub fn run(resolved: Resolved, options: RunOptions) -> Result<()> {
                 );
                 daemon.shortcuts = format!("unavailable: X server connection lost ({reason})");
             }
-            Ok(Event::Control((request, reply))) => {
-                let _ = reply.send(daemon.control(request));
-            }
+            Ok(Event::Control((request, reply))) => daemon.control(request, reply),
             Ok(Event::Signal(signal)) => {
                 if signal == signal_hook::consts::SIGUSR2 {
                     let profile = daemon.default_profile;
@@ -1364,6 +1510,13 @@ profiles:
         }
     }
 
+    /// Send `request` to the daemon; the answer it gives at once.
+    fn ask<M: Microphone>(daemon: &mut Daemon<M>, request: Request) -> Response {
+        let (reply, answer) = mpsc::channel();
+        daemon.control(request, reply);
+        answer.try_recv().expect("an answer at once")
+    }
+
     fn start(profile: &str) -> Request {
         Request::Start {
             profile: Some(profile.to_string()),
@@ -1417,16 +1570,16 @@ profiles:
     #[test]
     fn start_and_stop_queue_a_job_for_the_named_profile() {
         let mut t = rig(CONFIG);
-        let r = t.daemon.control(start("alpha"));
+        let r = ask(&mut t.daemon, start("alpha"));
         assert_eq!(r, Response::ok("recording (alpha)"));
         assert!(t.mic.0.borrow().recording);
         assert_eq!(t.daemon.status().state, "recording");
         assert_eq!(recording(&t).as_deref(), Some("alpha"));
         // A second start changes nothing while a recording runs.
-        let r = t.daemon.control(start("beta"));
+        let r = ask(&mut t.daemon, start("beta"));
         assert_eq!(r, Response::ok("recording (alpha)"));
 
-        let r = t.daemon.control(Request::Stop);
+        let r = ask(&mut t.daemon, Request::Stop);
         assert_eq!(r, Response::ok("transcribing"));
         assert!(!t.mic.0.borrow().recording);
         let job = next_job(&t);
@@ -1443,10 +1596,10 @@ profiles:
     #[test]
     fn toggle_without_a_name_uses_the_default_profile() {
         let mut t = rig(CONFIG);
-        let r = t.daemon.control(Request::Toggle { profile: None });
+        let r = ask(&mut t.daemon, Request::Toggle { profile: None });
         assert_eq!(r, Response::ok("recording (beta)"));
         // The second toggle stops what is recording, whichever profile it names.
-        let r = t.daemon.control(toggle("alpha"));
+        let r = ask(&mut t.daemon, toggle("alpha"));
         assert_eq!(r, Response::ok("transcribing"));
         let job = next_job(&t);
         assert_eq!(job.profile.name, "beta");
@@ -1456,7 +1609,7 @@ profiles:
     #[test]
     fn the_first_profile_is_the_default_when_none_is_configured() {
         let mut t = rig(&CONFIG.replace("default_profile: beta\n", ""));
-        let r = t.daemon.control(Request::Toggle { profile: None });
+        let r = ask(&mut t.daemon, Request::Toggle { profile: None });
         assert_eq!(r, Response::ok("recording (alpha)"));
     }
 
@@ -1464,7 +1617,7 @@ profiles:
     fn unknown_profile_is_refused_and_nothing_is_recorded() {
         let mut t = rig(CONFIG);
         for request in [start("gamma"), toggle("gamma")] {
-            let r = t.daemon.control(request);
+            let r = ask(&mut t.daemon, request);
             assert!(!r.ok);
             assert!(r.message.contains("unknown profile `gamma`"), "{r:?}");
             assert!(r.message.contains("alpha, beta"), "{r:?}");
@@ -1477,27 +1630,27 @@ profiles:
     fn a_microphone_that_cannot_start_leaves_the_daemon_idle_and_usable() {
         let mut t = rig(CONFIG);
         t.mic.0.borrow_mut().fail_start = true;
-        assert_eq!(t.daemon.control(start("alpha")), Response::ok("idle"));
-        assert_eq!(t.daemon.control(Request::Stop), Response::ok("idle"));
+        assert_eq!(ask(&mut t.daemon, start("alpha")), Response::ok("idle"));
+        assert_eq!(ask(&mut t.daemon, Request::Stop), Response::ok("idle"));
         assert!(
             t.queued.try_recv().is_err(),
             "nothing is sent to the worker"
         );
 
         t.mic.0.borrow_mut().fail_start = false;
-        let r = t.daemon.control(start("alpha"));
+        let r = ask(&mut t.daemon, start("alpha"));
         assert_eq!(r, Response::ok("recording (alpha)"));
     }
 
     #[test]
     fn cancel_discards_the_recording_and_invalidates_queued_jobs() {
         let mut t = rig(CONFIG);
-        t.daemon.control(start("alpha"));
-        t.daemon.control(Request::Stop);
+        ask(&mut t.daemon, start("alpha"));
+        ask(&mut t.daemon, Request::Stop);
         let queued = next_job(&t);
-        t.daemon.control(start("beta"));
+        ask(&mut t.daemon, start("beta"));
 
-        let r = t.daemon.control(Request::Cancel);
+        let r = ask(&mut t.daemon, Request::Cancel);
         assert_eq!(r, Response::ok("cancelled"));
         assert_eq!(t.mic.0.borrow().discarded, 1);
         assert!(queued_jobs(&t).is_empty(), "nothing is queued");
@@ -1506,8 +1659,8 @@ profiles:
         assert!(t.daemon.cancel.is_stale(queued.generation));
 
         // A recording made after the cancel is processed normally.
-        t.daemon.control(start("alpha"));
-        t.daemon.control(Request::Stop);
+        ask(&mut t.daemon, start("alpha"));
+        ask(&mut t.daemon, Request::Stop);
         assert!(!t.daemon.cancel.is_stale(next_job(&t).generation));
     }
 
@@ -1515,8 +1668,8 @@ profiles:
     fn job_reports_update_the_counters() {
         let mut t = rig(CONFIG);
         for _ in 0..3 {
-            t.daemon.control(start("alpha"));
-            t.daemon.control(Request::Stop);
+            ask(&mut t.daemon, start("alpha"));
+            ask(&mut t.daemon, Request::Stop);
         }
         assert_eq!(t.daemon.status().pending_jobs, 3);
         // Jobs are numbered and queued in the order they were recorded.
@@ -1546,8 +1699,8 @@ profiles:
         let t = rig(CONFIG);
         let mut daemon = t.daemon;
         drop(t.queued);
-        daemon.control(start("alpha"));
-        assert_eq!(daemon.control(Request::Stop), Response::ok("idle"));
+        ask(&mut daemon, start("alpha"));
+        assert_eq!(ask(&mut daemon, Request::Stop), Response::ok("idle"));
         assert_eq!(daemon.status().pending_jobs, 0);
     }
 
@@ -1683,20 +1836,20 @@ profiles:
         let mut t = rig(&bar_config(""));
         t.daemon.show_status();
         assert_eq!(bar(&t), Some("IDLE"));
-        t.daemon.control(start("alpha"));
+        ask(&mut t.daemon, start("alpha"));
         assert_eq!(bar(&t), Some("REC"));
-        t.daemon.control(Request::Stop);
+        ask(&mut t.daemon, Request::Stop);
         assert_eq!(bar(&t), Some("BUSY"));
         // The next recording starts while the first is transcribed.
-        t.daemon.control(start("beta"));
+        ask(&mut t.daemon, start("beta"));
         assert_eq!(bar(&t), Some("REC"));
         t.daemon.report(report(1, delivered_ok()));
         assert_eq!(bar(&t), Some("REC"));
-        t.daemon.control(Request::Stop);
+        ask(&mut t.daemon, Request::Stop);
         assert_eq!(bar(&t), Some("BUSY"));
         // Two jobs queued: the first done is not the end.
-        t.daemon.control(start("alpha"));
-        t.daemon.control(Request::Stop);
+        ask(&mut t.daemon, start("alpha"));
+        ask(&mut t.daemon, Request::Stop);
         t.daemon.report(report(2, delivered_ok()));
         assert_eq!(bar(&t), Some("BUSY"));
         t.daemon.report(report(3, Ok(Outcome::NoSpeech)));
@@ -1706,8 +1859,8 @@ profiles:
     #[test]
     fn the_bar_shows_a_failure_for_a_while() {
         let mut t = rig(&bar_config("  error_secs: 1\n"));
-        t.daemon.control(start("alpha"));
-        t.daemon.control(Request::Stop);
+        ask(&mut t.daemon, start("alpha"));
+        ask(&mut t.daemon, Request::Stop);
         t.daemon
             .report(report(1, Err(anyhow::anyhow!("no such model"))));
         assert_eq!(bar(&t), Some("ERR"));
@@ -1719,24 +1872,24 @@ profiles:
 
         // A microphone that cannot start fails the same way.
         t.mic.0.borrow_mut().fail_start = true;
-        t.daemon.control(start("alpha"));
+        ask(&mut t.daemon, start("alpha"));
         assert_eq!(bar(&t), Some("ERR"));
     }
 
     #[test]
     fn cancel_clears_the_bar_at_once() {
         let mut t = rig(&bar_config(""));
-        t.daemon.control(start("alpha"));
-        t.daemon.control(Request::Stop);
-        t.daemon.control(start("beta"));
+        ask(&mut t.daemon, start("alpha"));
+        ask(&mut t.daemon, Request::Stop);
+        ask(&mut t.daemon, start("beta"));
         assert_eq!(bar(&t), Some("REC"));
-        t.daemon.control(Request::Cancel);
+        ask(&mut t.daemon, Request::Cancel);
         // The worker reports the cancelled job only when it gets to it.
         assert_eq!(t.daemon.status().pending_jobs, 1);
         assert_eq!(bar(&t), Some("IDLE"));
         // A recording after the cancel counts again.
-        t.daemon.control(start("alpha"));
-        t.daemon.control(Request::Stop);
+        ask(&mut t.daemon, start("alpha"));
+        ask(&mut t.daemon, Request::Stop);
         assert_eq!(bar(&t), Some("BUSY"));
         t.daemon.report(report(1, Ok(Outcome::Cancelled)));
         assert_eq!(bar(&t), Some("BUSY"));
@@ -1754,7 +1907,7 @@ profiles:
             "{}models:\n  chunking: {{enabled: true, live: true}}\n",
             bar_config("")
         ));
-        t.daemon.control(start("alpha"));
+        ask(&mut t.daemon, start("alpha"));
         feed_due(&mut t);
         t.daemon.pump();
         assert!(t.mic.0.borrow().taken > 0, "audio went to the worker");
@@ -1771,14 +1924,14 @@ profiles:
         let read = || std::fs::read_to_string(&file).unwrap();
         t.daemon.show_status();
         assert_eq!(read(), "IDLE\n");
-        t.daemon.control(start("alpha"));
+        ask(&mut t.daemon, start("alpha"));
         assert_eq!(read(), "REC\n");
         // An unchanged state does not touch the file.
         std::fs::write(&file, "untouched").unwrap();
         t.daemon.pump();
-        t.daemon.control(Request::Status);
+        ask(&mut t.daemon, Request::Status);
         assert_eq!(read(), "untouched");
-        t.daemon.control(Request::Stop);
+        ask(&mut t.daemon, Request::Stop);
         assert_eq!(read(), "BUSY\n");
         drop(t);
         assert!(!file.exists(), "the stop removes the file");
@@ -1802,7 +1955,7 @@ profiles:
     #[test]
     fn a_live_recording_announces_its_model_at_the_start_and_sends_audio_meanwhile() {
         let mut t = rig(&live_config("{enabled: true, live: true}", true));
-        t.daemon.control(start("alpha"));
+        ask(&mut t.daemon, start("alpha"));
         let messages = sent(&t);
         let [WorkerMessage::Started {
             recording,
@@ -1828,7 +1981,7 @@ profiles:
         };
         assert_eq!((*recording, samples.len()), (1, 160));
 
-        t.daemon.control(Request::Stop);
+        ask(&mut t.daemon, Request::Stop);
         let jobs = queued_jobs(&t);
         assert_eq!(jobs.len(), 1);
         // The job carries the id of its recording and the whole recording.
@@ -1844,7 +1997,7 @@ profiles:
             ("{enabled: true, live: true}", false),
         ] {
             let mut t = rig(&live_config(chunking, vad));
-            t.daemon.control(start("alpha"));
+            ask(&mut t.daemon, start("alpha"));
             let messages = sent(&t);
             // The model is still loaded at the start.
             let [WorkerMessage::Started { live: false, .. }] = &messages[..] else {
@@ -1854,7 +2007,7 @@ profiles:
             t.daemon.pump();
             assert!(sent(&t).is_empty());
             assert_eq!(t.mic.0.borrow().taken, 0);
-            t.daemon.control(Request::Stop);
+            ask(&mut t.daemon, Request::Stop);
             assert_eq!(queued_jobs(&t).len(), 1);
         }
     }
@@ -1937,11 +2090,11 @@ profiles:
     #[test]
     fn a_discarded_live_recording_stops_its_decoding_at_once() {
         let mut t = rig(&live_config("{enabled: true, live: true}", true));
-        t.daemon.control(start("alpha"));
+        ask(&mut t.daemon, start("alpha"));
         let Some(WorkerMessage::Started { generation, .. }) = sent(&t).into_iter().next() else {
             panic!("a start");
         };
-        t.daemon.control(Request::Cancel);
+        ask(&mut t.daemon, Request::Cancel);
         assert!(matches!(
             &sent(&t)[..],
             [WorkerMessage::Discarded { recording: 1 }]
@@ -2248,5 +2401,243 @@ profiles:
         let reports: Vec<JobReport> = reports.try_iter().collect();
         assert_eq!(reports.len(), 1);
         assert!(delivered(&reports[0]).starts_with("[1-"));
+    }
+
+    // -- The last transcript again ------------------------------------------
+
+    /// Global output and a profile `alpha` with its own; `beta` has none.
+    const LAST_CONFIG: &str = r#"
+default_profile: beta
+audio:
+  extra_recording_ms: 0
+  feedback:
+    enabled: false
+output:
+  method: ctrl_shift_v
+  auto_submit: enter
+  append_trailing_space: true
+profiles:
+  alpha:
+    model: /models/alpha.gguf
+    output: {method: direct}
+  beta:
+    model: /models/beta.gguf
+"#;
+
+    fn delivered_from(id: u64, profile: &str, result: Result<Outcome>) -> JobReport {
+        JobReport {
+            id,
+            profile: profile.to_string(),
+            result,
+        }
+    }
+
+    fn text(text: &str) -> Result<Outcome> {
+        Ok(Outcome::Delivered {
+            text: text.into(),
+            raw: text.into(),
+            post_processed: false,
+        })
+    }
+
+    fn last(how: LastDelivery) -> Request {
+        Request::Last { how }
+    }
+
+    /// Ask for the last transcript with a desktop to deliver to: what the
+    /// output thread is asked to deliver.
+    fn last_delivery(t: &mut Rig, how: LastDelivery) -> Delivery {
+        let (desktop, deliveries) = mpsc::channel();
+        t.daemon.desktop = Some(desktop);
+        let (reply, answer) = mpsc::channel();
+        t.daemon.control(last(how), reply);
+        let delivery = deliveries.try_recv().expect("a delivery");
+        assert!(answer.try_recv().is_err(), "the output thread answers");
+        delivery
+    }
+
+    #[test]
+    fn only_delivered_text_becomes_the_last_transcript() {
+        let mut t = rig(LAST_CONFIG);
+        let r = ask(&mut t.daemon, last(LastDelivery::Print));
+        assert!(!r.ok && r.message.contains("no transcript"), "{r:?}");
+        assert_eq!(t.daemon.status().last_transcript, "none");
+
+        t.daemon
+            .report(delivered_from(1, "alpha", text("first words")));
+        t.daemon
+            .report(delivered_from(2, "beta", text("second words")));
+        for outcome in [
+            Ok(Outcome::NoSpeech),
+            Ok(Outcome::EmptyTranscript),
+            Ok(Outcome::Cancelled),
+            Err(anyhow::anyhow!("cannot paste")),
+            text(""),
+        ] {
+            t.daemon.report(delivered_from(3, "alpha", outcome));
+        }
+        let r = ask(&mut t.daemon, last(LastDelivery::Print));
+        assert_eq!(r, Response::print("second words"));
+        assert_eq!(t.daemon.status().last_transcript, "kept");
+        // The status never shows the text.
+        let status = serde_json::to_string(&t.daemon.status()).unwrap();
+        assert!(!status.contains("second words"), "{status}");
+    }
+
+    #[test]
+    fn the_last_transcript_goes_out_with_its_profiles_own_output_or_the_global_one() {
+        let mut t = rig(LAST_CONFIG);
+        let global = t.resolved.output.clone();
+
+        // alpha has an output of its own: that one, with the rest global.
+        t.daemon
+            .report(delivered_from(1, "alpha", text("own words")));
+        let d = last_delivery(&mut t, LastDelivery::Output);
+        assert_eq!(d.transcript.text, "own words");
+        assert_eq!(d.transcript.profile, "alpha");
+        assert_eq!(d.output.method, OutputMethod::Direct);
+        assert_eq!(d.output.auto_submit, global.auto_submit);
+
+        // beta has none, and a profile that is gone from the configuration
+        // has none either: the global output.
+        for profile in ["beta", "removed"] {
+            t.daemon
+                .report(delivered_from(2, profile, text("plain words")));
+            let d = last_delivery(&mut t, LastDelivery::Output);
+            assert_eq!(d.transcript.profile, profile);
+            assert_eq!(d.output, global, "{profile}");
+        }
+    }
+
+    #[test]
+    fn print_and_copy_replace_the_output_method() {
+        let mut t = rig(LAST_CONFIG);
+        t.daemon
+            .report(delivered_from(1, "alpha", text("some words")));
+        let d = last_delivery(&mut t, LastDelivery::Copy);
+        assert_eq!(d.output.method, OutputMethod::Clipboard);
+        assert!(!d.output.append_trailing_space, "exactly the text");
+        let r = ask(&mut t.daemon, last(LastDelivery::Print));
+        assert_eq!(r, Response::print("some words"));
+
+        // A dry run prints whatever was asked.
+        t.daemon.desktop = None;
+        for how in [LastDelivery::Output, LastDelivery::Copy] {
+            let r = ask(&mut t.daemon, last(how));
+            assert_eq!(r, Response::print("some words"), "{how:?}");
+        }
+    }
+
+    #[test]
+    fn stdout_prints_for_the_client_and_none_delivers_nothing() {
+        enum Expect {
+            Printed,
+            Nothing,
+            HandedToTheScript,
+        }
+        for (method, expect) in [
+            ("stdout", Expect::Printed),
+            ("none", Expect::Nothing),
+            (
+                "external_script, script: /bin/true",
+                Expect::HandedToTheScript,
+            ),
+        ] {
+            let yaml = LAST_CONFIG.replace("{method: direct}", &format!("{{method: {method}}}"));
+            let mut t = rig(&yaml);
+            t.daemon
+                .report(delivered_from(1, "alpha", text("some words")));
+            let (desktop, deliveries) = mpsc::channel();
+            t.daemon.desktop = Some(desktop);
+            let (reply, answer) = mpsc::channel();
+            t.daemon.control(last(LastDelivery::Output), reply);
+            match expect {
+                Expect::Printed => {
+                    assert_eq!(answer.try_recv().unwrap(), Response::print("some words"));
+                    assert!(deliveries.try_recv().is_err());
+                }
+                Expect::Nothing => {
+                    let r = answer.try_recv().unwrap();
+                    assert!(r.ok && r.text.is_none(), "{r:?}");
+                    assert!(r.message.contains("none"), "{r:?}");
+                    assert!(deliveries.try_recv().is_err());
+                }
+                Expect::HandedToTheScript => {
+                    let d = deliveries.try_recv().expect("the script runs");
+                    assert_eq!(d.output.method, OutputMethod::ExternalScript);
+                    assert!(answer.try_recv().is_err(), "the output thread answers");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn switched_off_nothing_is_kept() {
+        let yaml = LAST_CONFIG.replace("  method: ctrl_shift_v\n", "  keep_last: false\n");
+        let mut t = rig(&yaml);
+        t.daemon
+            .report(delivered_from(1, "beta", text("some words")));
+        let r = ask(&mut t.daemon, last(LastDelivery::Print));
+        assert!(!r.ok && r.message.contains("keep_last"), "{r:?}");
+        assert_eq!(t.daemon.status().last_transcript, "off");
+    }
+
+    #[test]
+    fn the_last_transcript_survives_a_restart_of_the_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("diktat/last");
+        let mut t = rig(LAST_CONFIG);
+        t.daemon.last = LastTranscript::open(true, Some(&file));
+        t.daemon
+            .report(delivered_from(1, "alpha", text("before the crash")));
+        drop(t);
+
+        let mut t = rig(LAST_CONFIG);
+        t.daemon.last = LastTranscript::open(true, Some(&file));
+        let d = last_delivery(&mut t, LastDelivery::Output);
+        assert_eq!(d.transcript.text, "before the crash");
+        assert_eq!(d.output.method, OutputMethod::Direct, "still alpha's own");
+    }
+
+    struct FailingSink;
+
+    impl TextSink for FailingSink {
+        fn emit(&mut self, _text: &str, _output: &OutputConfig, _profile: &str) -> Result<()> {
+            bail!("`xdotool` was not found")
+        }
+    }
+
+    #[test]
+    fn the_output_thread_delivers_through_the_shared_output_and_answers() {
+        let shared = Arc::new(Mutex::new(Typed::default()));
+        let (deliveries, rx) = mpsc::channel();
+        let sink = shared.clone();
+        let thread = std::thread::spawn(move || deliver_all(rx, sink));
+        let transcript = Transcript {
+            profile: "beta".into(),
+            text: "some words".into(),
+        };
+        let (reply, answer) = mpsc::channel();
+        let output = OutputConfig {
+            append_trailing_space: true,
+            ..OutputConfig::default()
+        };
+        deliveries
+            .send(Delivery {
+                transcript: transcript.clone(),
+                output: output.clone(),
+                reply,
+            })
+            .unwrap();
+        let r = answer.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(r.ok, "{r:?}");
+        drop(deliveries);
+        thread.join().unwrap();
+        // The trailing space of the output, as for a dictation.
+        assert_eq!(shared.lock().unwrap().0, ["some words "]);
+
+        let r = deliver(&mut FailingSink, &transcript, &output);
+        assert!(!r.ok, "{r:?}");
+        assert!(r.message.contains("not found"), "{r:?}");
     }
 }

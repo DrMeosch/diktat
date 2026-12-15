@@ -1,4 +1,4 @@
-//! Control socket: lets `diktat toggle|start|stop|cancel|status` (and
+//! Control socket: lets `diktat toggle|start|stop|cancel|status|last` (and
 //! therefore scripts, window-manager bindings or foot pedals) drive a running
 //! daemon. One JSON request line, one JSON response line.
 
@@ -15,11 +15,45 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Request {
-    Toggle { profile: Option<String> },
-    Start { profile: Option<String> },
+    Toggle {
+        profile: Option<String>,
+    },
+    Start {
+        profile: Option<String>,
+    },
     Stop,
     Cancel,
     Status,
+    /// Deliver the last transcript again.
+    Last {
+        #[serde(default)]
+        how: LastDelivery,
+    },
+}
+
+impl Request {
+    /// How long the daemon may take to answer.
+    pub fn answer_within(&self) -> Duration {
+        match self {
+            // The answer comes once the text is pasted, typed or handed to
+            // the script.
+            Request::Last { .. } => Duration::from_secs(60),
+            _ => Duration::from_secs(5),
+        }
+    }
+}
+
+/// How `diktat last` delivers the transcript.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LastDelivery {
+    /// The global `output` section.
+    #[default]
+    Output,
+    /// Printed by the client.
+    Print,
+    /// Copied to the clipboard.
+    Copy,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -28,6 +62,9 @@ pub struct Response {
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<Status>,
+    /// Text for the client to print on its stdout instead of the message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
 }
 
 impl Response {
@@ -36,6 +73,7 @@ impl Response {
             ok: true,
             message: message.into(),
             status: None,
+            text: None,
         }
     }
 
@@ -44,6 +82,15 @@ impl Response {
             ok: false,
             message: message.into(),
             status: None,
+            text: None,
+        }
+    }
+
+    /// `text`, for the client to print.
+    pub fn print(text: impl Into<String>) -> Response {
+        Response {
+            text: Some(text.into()),
+            ..Response::ok("")
         }
     }
 }
@@ -61,6 +108,10 @@ pub struct Status {
     pub shortcuts: String,
     pub completed: u64,
     pub failed: u64,
+    /// Whether a transcript is kept for `diktat last`: `kept`, `none` or
+    /// `off` (never the text).
+    #[serde(default)]
+    pub last_transcript: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -165,11 +216,12 @@ fn handle_client(stream: &UnixStream, tx: &Sender<ControlMessage>) -> Result<Res
         bail!("request too long");
     }
     let request: Request = serde_json::from_str(line.trim()).context("invalid request")?;
+    let wait = request.answer_within();
     let (reply_tx, reply_rx) = mpsc::channel();
     tx.send((request, reply_tx))
         .map_err(|_| anyhow!("daemon is shutting down"))?;
     reply_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(wait)
         .map_err(|_| anyhow!("daemon did not answer in time"))
 }
 
@@ -181,7 +233,8 @@ pub fn send(path: &Path, request: &Request) -> Result<Response> {
             path.display()
         )
     })?;
-    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    // Longer than the daemon waits, so its own answer about a timeout arrives.
+    stream.set_read_timeout(Some(request.answer_within() + Duration::from_secs(5)))?;
     let mut line = serde_json::to_string(request)?;
     line.push('\n');
     stream.write_all(line.as_bytes())?;
@@ -236,6 +289,15 @@ mod tests {
             Request::Stop,
             Request::Cancel,
             Request::Status,
+            Request::Last {
+                how: LastDelivery::Output,
+            },
+            Request::Last {
+                how: LastDelivery::Print,
+            },
+            Request::Last {
+                how: LastDelivery::Copy,
+            },
         ];
         for request in requests {
             let line = serde_json::to_string(&request).unwrap();
@@ -265,15 +327,25 @@ mod tests {
             shortcuts: "registered".into(),
             completed: 5,
             failed: 1,
+            last_transcript: "kept".into(),
         };
         let full = Response {
             ok: true,
             message: "recording".into(),
             status: Some(status.clone()),
+            text: None,
         };
         let line = serde_json::to_string(&full).unwrap();
         let back: Response = serde_json::from_str(&line).unwrap();
         assert_eq!(back.status, Some(status));
+
+        // Text to print, with a line break of its own.
+        let print = Response::print("line one\nline two");
+        let line = serde_json::to_string(&print).unwrap();
+        assert!(!line.contains('\n'), "one response, one line: {line}");
+        let back: Response = serde_json::from_str(&line).unwrap();
+        assert_eq!(back, print);
+        assert!(back.ok);
     }
 
     #[test]
@@ -302,6 +374,22 @@ mod tests {
         BufReader::new(&silent).read_line(&mut answer).unwrap();
         let r: Response = serde_json::from_str(answer.trim()).unwrap();
         assert!(!r.ok, "{r:?}");
+    }
+
+    #[test]
+    fn the_last_transcript_may_take_longer_than_other_answers() {
+        // Typing a long text takes longer than other requests may.
+        let (_dir, path) = serve_with(|request| {
+            if matches!(request, Request::Last { .. }) {
+                std::thread::sleep(Duration::from_millis(5500));
+            }
+            Response::ok("done")
+        });
+        let last = Request::Last {
+            how: LastDelivery::Output,
+        };
+        assert!(last.answer_within() > Request::Status.answer_within());
+        assert_eq!(send(&path, &last).unwrap(), Response::ok("done"));
     }
 
     #[test]
@@ -355,6 +443,17 @@ mod tests {
             serde_json::from_str::<Request>(r#"{"cmd":"cancel"}"#).unwrap(),
             Request::Cancel
         );
+        assert_eq!(
+            serde_json::from_str::<Request>(r#"{"cmd":"last"}"#).unwrap(),
+            Request::Last {
+                how: LastDelivery::Output
+            }
+        );
+        let json = serde_json::to_string(&Request::Last {
+            how: LastDelivery::Copy,
+        })
+        .unwrap();
+        assert_eq!(json, r#"{"cmd":"last","how":"copy"}"#);
         assert!(serde_json::from_str::<Request>(r#"{"cmd":"explode"}"#).is_err());
     }
 
@@ -376,7 +475,11 @@ mod tests {
                             state: "idle".into(),
                             ..Status::default()
                         }),
+                        text: None,
                     },
+                    Request::Last {
+                        how: LastDelivery::Print,
+                    } => Response::print("the last words"),
                     Request::Toggle { profile } => {
                         Response::ok(format!("toggled {}", profile.unwrap_or_default()))
                     }
@@ -396,6 +499,11 @@ mod tests {
         assert_eq!(r, Response::ok("toggled fast"));
         let r = send(&path, &Request::Status).unwrap();
         assert_eq!(r.status.unwrap().state, "idle");
+        let last = Request::Last {
+            how: LastDelivery::Print,
+        };
+        let r = send(&path, &last).unwrap();
+        assert_eq!(r, Response::print("the last words"));
         let r = send(&path, &Request::Stop).unwrap();
         assert!(!r.ok);
 

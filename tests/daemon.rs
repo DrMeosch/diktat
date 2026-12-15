@@ -55,6 +55,16 @@ fn start_with_models(models_config: &str, extra_config: &str) -> Daemon {
 
 /// Start a daemon whose files (configuration, socket, models) live in `dir`.
 fn start_in(dir: tempfile::TempDir, models_config: &str, extra_config: &str) -> Daemon {
+    start_env(dir, models_config, extra_config, None)
+}
+
+/// [`start_in`], with `runtime` as `XDG_RUNTIME_DIR`.
+fn start_env(
+    dir: tempfile::TempDir,
+    models_config: &str,
+    extra_config: &str,
+    runtime: Option<&Path>,
+) -> Daemon {
     let socket = dir.path().join("diktat.sock");
     let config = dir.path().join("config.yml");
     std::fs::write(
@@ -66,7 +76,11 @@ fn start_in(dir: tempfile::TempDir, models_config: &str, extra_config: &str) -> 
         ),
     )
     .unwrap();
-    let child = bin()
+    let mut command = bin();
+    if let Some(runtime) = runtime {
+        command.env("XDG_RUNTIME_DIR", runtime);
+    }
+    let child = command
         .args([
             "-c",
             config.to_str().unwrap(),
@@ -182,6 +196,73 @@ fn control_commands_are_answered() {
     let o = ctl(&d.socket, &["stop"]);
     assert!(o.status.success());
     assert_eq!(status(&d.socket)["state"], "idle");
+}
+
+/// The last transcript as a daemon before keeps it in the runtime directory.
+fn keep_last_transcript(runtime: &Path, text: &str) -> PathBuf {
+    use std::os::unix::fs::DirBuilderExt;
+    let dir = runtime.join("diktat");
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
+        .unwrap();
+    let file = dir.join("last");
+    let json = serde_json::json!({"profile": "beta", "text": text});
+    std::fs::write(&file, json.to_string()).unwrap();
+    file
+}
+
+#[test]
+fn the_last_transcript_is_found_again_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = dir.path().join("run");
+    keep_last_transcript(&runtime, "Words from before the restart.");
+    let d = start_env(
+        dir,
+        "  auto_download: false
+",
+        "",
+        Some(&runtime),
+    );
+    assert_eq!(status(&d.socket)["last_transcript"], "kept");
+    // A dry run prints what it would deliver; --print always prints.
+    for args in [&["last"][..], &["last", "--print"], &["last", "--copy"]] {
+        let o = ctl(&d.socket, args);
+        assert!(o.status.success(), "{args:?}: {}", text(&o.stderr));
+        assert_eq!(text(&o.stdout), "Words from before the restart.\n");
+    }
+    let o = ctl(&d.socket, &["status"]);
+    assert!(text(&o.stdout).contains("last:"), "{}", text(&o.stdout));
+}
+
+#[test]
+fn without_a_last_transcript_or_with_keeping_off_last_says_so() {
+    let d = start("");
+    let o = ctl(&d.socket, &["last"]);
+    assert!(!o.status.success());
+    assert!(
+        text(&o.stderr).contains("no transcript"),
+        "{}",
+        text(&o.stderr)
+    );
+    assert_eq!(text(&o.stdout), "");
+
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = dir.path().join("run");
+    let file = keep_last_transcript(&runtime, "Secret words.");
+    let d = start_env(
+        dir,
+        "  auto_download: false\n",
+        "output:\n  keep_last: false\n",
+        Some(&runtime),
+    );
+    // Answered by the main loop, which runs once the daemon has started.
+    assert_eq!(status(&d.socket)["last_transcript"], "off");
+    assert!(!file.exists(), "the transcript kept before is removed");
+    let o = ctl(&d.socket, &["last", "--print"]);
+    assert!(!o.status.success());
+    assert!(text(&o.stderr).contains("keep_last"), "{}", text(&o.stderr));
 }
 
 #[test]
