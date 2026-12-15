@@ -2,7 +2,7 @@
 name = "diktat"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.89"
 description = "Console-only push-to-talk dictation daemon: one global shortcut per speech-to-text model profile"
 license = "MIT"
 readme = "README.md"
@@ -39,6 +39,8 @@ signal-hook = "0.3"
 transcribe-cpp = { version = "0.6.0", default-features = false }
 ureq = { version = "3", features = ["json"] }
 x11rb = { version = "0.13", features = ["xkb"] }
+# Desktop notifications over D-Bus, in Rust (no libdbus).
+zbus = { version = "6", default-features = false, features = ["default-rt", "proxy"] }
 
 [build-dependencies]
 serde = { version = "1", features = ["derive"] }

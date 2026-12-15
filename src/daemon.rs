@@ -22,6 +22,7 @@ use crate::hotkey::{HotkeyEvent, Shortcut};
 use crate::last::{Kept, LastTranscript, Transcript};
 use crate::live::{self, LiveRecording};
 use crate::llm::HttpLlm;
+use crate::notify::{Notice, Notifier};
 use crate::output::{DesktopSink, StdoutSink};
 use crate::pipeline::{
     CancelFlag, Cancelled, Job, Outcome, Pipeline, PipelineSettings, PostProcessor, SaveAudio,
@@ -352,6 +353,9 @@ where
             Task::Preload(path) => {
                 if let Err(e) = self.load(&path) {
                     log::error!("cannot preload model: {e:#}");
+                    self.pipeline
+                        .notifier
+                        .notify(Notice::error("Cannot load the model", format!("{e:#}")));
                 }
             }
             Task::Start(recording) => self.start(recording),
@@ -528,14 +532,19 @@ struct Delivery {
 
 /// Deliver what `diktat last` asks for, one after the other, through `sink`,
 /// which the dictations use too.
-fn deliver_all(deliveries: Receiver<Delivery>, mut sink: impl TextSink) {
+fn deliver_all(deliveries: Receiver<Delivery>, mut sink: impl TextSink, notifier: Notifier) {
     for delivery in deliveries {
-        let response = deliver(&mut sink, &delivery.transcript, &delivery.output);
+        let response = deliver(&mut sink, &delivery.transcript, &delivery.output, &notifier);
         let _ = delivery.reply.send(response);
     }
 }
 
-fn deliver(sink: &mut impl TextSink, transcript: &Transcript, output: &OutputConfig) -> Response {
+fn deliver(
+    sink: &mut impl TextSink,
+    transcript: &Transcript,
+    output: &OutputConfig,
+    notifier: &Notifier,
+) -> Response {
     let mut text = transcript.text.clone();
     if output.append_trailing_space {
         text.push(' ');
@@ -555,8 +564,13 @@ fn deliver(sink: &mut impl TextSink, transcript: &Transcript, output: &OutputCon
             })
         }
         Err(e) => {
-            log::error!("cannot deliver the last transcript: {e:#}");
-            Response::error(format!("cannot deliver the last transcript: {e:#}"))
+            let error = format!("{e:#}");
+            log::error!("cannot deliver the last transcript: {error}");
+            notifier.notify(Notice::error(
+                format!("Text not delivered ({})", transcript.profile),
+                "cannot deliver the last transcript; the details are in the log",
+            ));
+            Response::error(format!("cannot deliver the last transcript: {error}"))
         }
     }
 }
@@ -653,6 +667,11 @@ struct Daemon<M> {
     desktop: Option<Sender<Delivery>>,
     /// `--save-audio`, for the recordings that never reach the worker.
     save_audio: Option<SaveAudio>,
+    /// Shows the errors and warnings on the desktop.
+    notifier: Notifier,
+    /// Why the recording a control request started or stopped failed, for
+    /// the answer to that request.
+    failure: Option<String>,
 }
 
 impl<M: Microphone> Daemon<M> {
@@ -713,6 +732,8 @@ impl<M: Microphone> Daemon<M> {
             output: resolved.output.clone(),
             desktop: None,
             save_audio: None,
+            notifier: Notifier::default(),
+            failure: None,
             profiles,
             models,
             default_profile,
@@ -757,7 +778,11 @@ impl<M: Microphone> Daemon<M> {
                         self.started(profile);
                     }
                     Err(e) => {
-                        log::error!("[{name}] cannot record: {e:#}");
+                        let error = format!("{e:#}");
+                        log::error!("[{name}] cannot record: {error}");
+                        self.notifier
+                            .notify(Notice::error(format!("Cannot record ({name})"), &error));
+                        self.failure = Some(format!("cannot record: {error}"));
                         self.coordinator.recording_failed();
                         self.feedback.play(Cue::Cancel);
                         self.status_bar.error(Instant::now());
@@ -788,7 +813,13 @@ impl<M: Microphone> Daemon<M> {
                 if audio::is_digital_silence(&samples) {
                     // A muted or wrong input, not a quiet speaker: say what
                     // to check instead of transcribing it to nothing.
-                    log::warn!("[{}] {}", p.name, self.recorder.silence_report());
+                    let report = self.recorder.silence_report();
+                    log::warn!("[{}] {report}", p.name);
+                    self.notifier.notify(Notice::error(
+                        format!("The microphone records only silence ({})", p.name),
+                        &report,
+                    ));
+                    self.failure = Some(report);
                     self.feedback.play(Cue::Cancel);
                     self.status_bar.error(Instant::now());
                     if let Some(save) = &self.save_audio {
@@ -819,7 +850,7 @@ impl<M: Microphone> Daemon<M> {
                 if self.jobs.send(WorkerMessage::Job(job)).is_ok() {
                     self.pending.insert(id, generation);
                 } else {
-                    log::error!("transcription worker is gone");
+                    self.worker_gone();
                 }
             }
             Action::DiscardRecording { profile } => {
@@ -864,7 +895,7 @@ impl<M: Microphone> Daemon<M> {
             generation: self.cancel.current(),
         };
         if self.jobs.send(started).is_err() {
-            log::error!("transcription worker is gone");
+            self.worker_gone();
         }
         self.recording = Some(recording);
     }
@@ -959,7 +990,13 @@ impl<M: Microphone> Daemon<M> {
             }
             Ok(Outcome::DeliveryFailed { text, error }) => {
                 self.last.set(&report.profile, &text);
-                self.fail(&report.profile, &error);
+                let mut body =
+                    String::from("the text could not be delivered; the details are in the log");
+                if matches!(self.last.get(), Kept::Transcript(_)) {
+                    body.push_str("; `diktat last` delivers it again");
+                }
+                let summary = format!("Text not delivered ({})", report.profile);
+                self.fail(&report.profile, &error, Notice::error(summary, body));
             }
             Ok(Outcome::NoSpeech) => log::info!("[{}] no speech detected", report.profile),
             Ok(Outcome::EmptyTranscript) => {
@@ -968,16 +1005,32 @@ impl<M: Microphone> Daemon<M> {
             Ok(Outcome::Cancelled) => {
                 log::info!("[{}] job {} cancelled", report.profile, report.id)
             }
-            Err(e) => self.fail(&report.profile, &format!("{e:#}")),
+            Err(e) => {
+                let error = format!("{e:#}");
+                let summary = format!("Dictation failed ({})", report.profile);
+                self.fail(&report.profile, &error, Notice::error(summary, &error));
+            }
         }
         self.show_status();
     }
 
-    fn fail(&mut self, profile: &str, error: &str) {
+    /// A dictation failed with `error`: log it, play the error tone and show
+    /// `notice`.
+    fn fail(&mut self, profile: &str, error: &str, notice: Notice) {
         self.failed += 1;
         log::error!("[{profile}] {error}");
+        self.notifier.notify(notice);
         self.feedback.play(Cue::Cancel);
         self.status_bar.error(Instant::now());
+    }
+
+    fn worker_gone(&self) {
+        let error = "the transcription worker is gone";
+        log::error!("{error}");
+        self.notifier.notify(Notice::error(
+            "Dictation failed",
+            format!("{error}; restart diktat (the log says why it ended)"),
+        ));
     }
 
     fn status(&self) -> Status {
@@ -1020,23 +1073,14 @@ impl<M: Microphone> Daemon<M> {
     fn control(&mut self, request: Request, reply: Sender<Response>) {
         let response = match request {
             Request::Toggle { profile } => match self.profile_index(profile.as_deref()) {
-                Ok(i) => {
-                    self.input(Input::Toggle { profile: i });
-                    self.state_response()
-                }
+                Ok(i) => self.answer(Input::Toggle { profile: i }),
                 Err(e) => Response::error(e),
             },
             Request::Start { profile } => match self.profile_index(profile.as_deref()) {
-                Ok(i) => {
-                    self.input(Input::Start { profile: i });
-                    self.state_response()
-                }
+                Ok(i) => self.answer(Input::Start { profile: i }),
                 Err(e) => Response::error(e),
             },
-            Request::Stop => {
-                self.input(Input::Stop);
-                self.state_response()
-            }
+            Request::Stop => self.answer(Input::Stop),
             Request::Cancel => {
                 self.input(Input::Cancel);
                 Response::ok("cancelled")
@@ -1111,6 +1155,17 @@ impl<M: Microphone> Daemon<M> {
         }
     }
 
+    /// Handle `input`, which may start or stop a recording: the answer says
+    /// why when the recording cannot start or records only silence.
+    fn answer(&mut self, input: Input) -> Response {
+        self.failure = None;
+        self.input(input);
+        match self.failure.take() {
+            Some(failure) => Response::error(failure),
+            None => self.state_response(),
+        }
+    }
+
     fn state_response(&self) -> Response {
         match self.coordinator.recording() {
             Some(i) => Response::ok(format!("recording ({})", self.profiles[i].name)),
@@ -1159,6 +1214,10 @@ pub fn run(resolved: Resolved, options: RunOptions) -> Result<()> {
     let listener = control::bind(&options.socket)?;
     let _socket_file = SocketFile(&options.socket);
     let cfg = &resolved.config;
+    let notifier = Notifier::start(&cfg.notifications).unwrap_or_else(|e| {
+        log::warn!("desktop notifications are off: {e:#}");
+        Notifier::default()
+    });
 
     engine::init_native_logging();
     log::info!(
@@ -1203,10 +1262,11 @@ pub fn run(resolved: Resolved, options: RunOptions) -> Result<()> {
         .chain(cfg.output.keep_last.then_some(resolved.output.method))
         .any(|method| method.uses_xdotool() || method.uses_clipboard());
     if needs_x11 && !options.dry_run && std::env::var_os("DISPLAY").is_none() {
-        log::warn!(
-            "DISPLAY is not set, so text cannot be pasted or typed. Under systemd run \
-             `systemctl --user import-environment DISPLAY XAUTHORITY` before starting the service."
-        );
+        let why = "DISPLAY is not set, so text cannot be pasted or typed. Under systemd run \
+                   `systemctl --user import-environment DISPLAY XAUTHORITY` before starting the \
+                   service.";
+        log::warn!("{why}");
+        notifier.notify(Notice::warning("Text cannot be pasted", why));
     }
 
     // Worker: owns the engine, the LLM client and the output.
@@ -1236,6 +1296,7 @@ pub fn run(resolved: Resolved, options: RunOptions) -> Result<()> {
     // One output for the dictations and `diktat last`, used by one at a time.
     let desktop = (!options.dry_run).then(|| Arc::new(Mutex::new(DesktopSink::system())));
     let worker_desktop = desktop.clone();
+    let worker_notifier = notifier.clone();
     std::thread::Builder::new()
         .name("worker".into())
         .spawn(move || {
@@ -1249,6 +1310,7 @@ pub fn run(resolved: Resolved, options: RunOptions) -> Result<()> {
                 sink,
                 settings,
                 cancel: worker_cancel,
+                notifier: worker_notifier,
             };
             Worker::new(pipeline, downloads, auto_download, unload_after).run(job_rx, report_tx)
         })
@@ -1268,20 +1330,27 @@ pub fn run(resolved: Resolved, options: RunOptions) -> Result<()> {
             Some(source) if cfg.models.auto_download => {
                 to_fetch.push((m.label.clone(), source.clone(), m.path.clone()))
             }
-            _ => log::warn!(
-                "model {} is missing ({}); its profiles will fail until it is downloaded",
-                m.label,
-                m.path.display()
-            ),
+            _ => {
+                let why = format!(
+                    "model {} is missing ({}); its profiles will fail until it is downloaded \
+                     with `diktat models download`",
+                    m.label,
+                    m.path.display()
+                );
+                log::warn!("{why}");
+                notifier.notify(Notice::warning("Model missing", why));
+            }
         }
     }
     if !to_fetch.is_empty() {
+        let notifier = notifier.clone();
         std::thread::Builder::new()
             .name("download".into())
             .spawn(move || {
                 for (label, source, path) in to_fetch {
                     if let Err(e) = fetch_model(&label, &source, &path) {
                         log::error!("{e:#}");
+                        notifier.notify(Notice::error("Model download failed", format!("{e:#}")));
                     }
                 }
             })
@@ -1304,16 +1373,21 @@ pub fn run(resolved: Resolved, options: RunOptions) -> Result<()> {
     forward(control_rx, tx.clone(), Event::Control);
 
     let (bindings, shortcuts) = shortcut_bindings(&resolved);
-    let shortcut_state = register_shortcuts(shortcuts, &tx);
+    let shortcut_state = register_shortcuts(shortcuts, &tx, &notifier);
     drop(tx);
 
     // A muted microphone is refused at every recording start; say it now too.
     match audio::input_device(cfg.audio.input_device.as_deref()) {
         Ok((name, Some(source))) => {
-            log::warn!("microphone `{name}`: {source}; until then dictation cannot record")
+            let why = format!("microphone `{name}`: {source}; until then dictation cannot record");
+            log::warn!("{why}");
+            notifier.notify(Notice::warning("Microphone off", why));
         }
         Ok((name, None)) => log::debug!("microphone: {name}"),
-        Err(e) => log::warn!("{e:#}"),
+        Err(e) => {
+            log::warn!("{e:#}");
+            notifier.notify(Notice::warning("No microphone", format!("{e:#}")));
+        }
     }
     let mut daemon = Daemon::new(
         &resolved,
@@ -1326,11 +1400,13 @@ pub fn run(resolved: Resolved, options: RunOptions) -> Result<()> {
     );
     daemon.shortcuts = shortcut_state;
     daemon.save_audio = options.save_audio.clone();
+    daemon.notifier = notifier.clone();
     if let Some(desktop) = desktop {
         let (delivery_tx, delivery_rx) = mpsc::channel::<Delivery>();
+        let notifier = notifier.clone();
         std::thread::Builder::new()
             .name("output".into())
-            .spawn(move || deliver_all(delivery_rx, desktop))
+            .spawn(move || deliver_all(delivery_rx, desktop, notifier))
             .context("cannot start output thread")?;
         daemon.desktop = Some(delivery_tx);
     }
@@ -1344,10 +1420,12 @@ pub fn run(resolved: Resolved, options: RunOptions) -> Result<()> {
                 dispatch_hotkey(&mut daemon, &bindings, event)
             }
             Ok(Event::Shortcut(ShortcutMessage::Lost(reason))) => {
-                log::error!(
+                let why = format!(
                     "the connection to the X server ended ({reason}); shortcuts no longer \
                      work, `diktat toggle` still does"
                 );
+                log::error!("{why}");
+                notifier.notify(Notice::error("Shortcuts stopped working", why));
                 daemon.shortcuts = format!("unavailable: X server connection lost ({reason})");
             }
             Ok(Event::Control((request, reply))) => daemon.control(request, reply),
@@ -1372,17 +1450,18 @@ pub fn run(resolved: Resolved, options: RunOptions) -> Result<()> {
 
 /// Register the shortcuts with the X server and forward their events to
 /// `tx`. Returns the state `diktat status` reports.
-fn register_shortcuts(shortcuts: Vec<Shortcut>, tx: &Sender<Event>) -> String {
+fn register_shortcuts(shortcuts: Vec<Shortcut>, tx: &Sender<Event>, notifier: &Notifier) -> String {
     if shortcuts.is_empty() {
         log::warn!("no shortcuts configured; use `diktat toggle <profile>` to dictate");
         return "none configured".to_string();
     }
     if std::env::var_os("DISPLAY").is_none() {
-        log::error!(
-            "DISPLAY is not set, so shortcuts cannot be registered with the X server \
-             (`diktat toggle` still works). Under systemd run \
-             `systemctl --user import-environment DISPLAY XAUTHORITY` before starting the service."
-        );
+        let why = "DISPLAY is not set, so shortcuts cannot be registered with the X server \
+                   (`diktat toggle` still works). Under systemd run \
+                   `systemctl --user import-environment DISPLAY XAUTHORITY` before starting the \
+                   service.";
+        log::error!("{why}");
+        notifier.notify(Notice::error("Shortcuts unavailable", why));
         return "unavailable: DISPLAY is not set".to_string();
     }
     let count = shortcuts.len();
@@ -1391,6 +1470,7 @@ fn register_shortcuts(shortcuts: Vec<Shortcut>, tx: &Sender<Event>) -> String {
         Ok(warnings) => {
             for w in &warnings {
                 log::warn!("{w}");
+                notifier.notify(Notice::error("Shortcut unavailable", w));
             }
             forward(shortcut_rx, tx.clone(), Event::Shortcut);
             log::debug!(
@@ -1404,7 +1484,9 @@ fn register_shortcuts(shortcuts: Vec<Shortcut>, tx: &Sender<Event>) -> String {
             }
         }
         Err(e) => {
-            log::error!("cannot register shortcuts (`diktat toggle` still works): {e:#}");
+            let why = format!("cannot register shortcuts (`diktat toggle` still works): {e:#}");
+            log::error!("{why}");
+            notifier.notify(Notice::error("Shortcuts unavailable", why));
             format!("unavailable: {e:#}")
         }
     }
@@ -1440,6 +1522,7 @@ mod tests {
     use super::*;
     use crate::config::Config;
     use crate::hotkey::Matcher;
+    use crate::notify;
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -1517,12 +1600,19 @@ profiles:
     const F9: u16 = 67;
     const F10: u16 = 68;
 
-    /// A daemon with a fake microphone and no worker: queued jobs stay in `queued`.
+    /// A daemon with a fake microphone and no worker: queued jobs stay in
+    /// `queued`, desktop notifications in `notices`.
     struct Rig {
         daemon: Daemon<FakeMic>,
         mic: FakeMic,
         queued: Receiver<WorkerMessage>,
+        notices: Receiver<Notice>,
         resolved: Resolved,
+    }
+
+    /// The desktop notifications since the last look.
+    fn notices(t: &Rig) -> Vec<Notice> {
+        t.notices.try_iter().collect()
     }
 
     fn rig(yaml: &str) -> Rig {
@@ -1533,7 +1623,7 @@ profiles:
         let models = resolve_models(&resolved).unwrap();
         let (jobs, queued) = mpsc::channel();
         let mic = FakeMic::default();
-        let daemon = Daemon::new(
+        let mut daemon = Daemon::new(
             &resolved,
             models,
             mic.clone(),
@@ -1542,10 +1632,13 @@ profiles:
             transcribe_cpp::CancelToken::new(),
             StatusBar::silent(&resolved.config.status),
         );
+        let (notifier, notices) = Notifier::channel();
+        daemon.notifier = notifier;
         Rig {
             daemon,
             mic,
             queued,
+            notices,
             resolved,
         }
     }
@@ -1670,7 +1763,22 @@ profiles:
     fn a_microphone_that_cannot_start_leaves_the_daemon_idle_and_usable() {
         let mut t = rig(CONFIG);
         t.mic.0.borrow_mut().fail_start = true;
-        assert_eq!(ask(&mut t.daemon, start("alpha")), Response::ok("idle"));
+        // `diktat start` and `diktat toggle` say why, as an error.
+        for request in [start("alpha"), toggle("beta")] {
+            let r = ask(&mut t.daemon, request);
+            assert!(!r.ok, "{r:?}");
+            assert!(r.message.contains("cannot record"), "{r:?}");
+            assert!(r.message.contains("no microphone"), "{r:?}");
+            assert_eq!(t.daemon.status().state, "idle");
+        }
+        // And the desktop shows it, once per profile.
+        let shown = notices(&t);
+        assert_eq!(shown.len(), 2);
+        for (notice, profile) in shown.iter().zip(["alpha", "beta"]) {
+            assert_eq!(notice.level, notify::Level::Error);
+            assert!(notice.summary.contains(profile), "{notice:?}");
+            assert!(notice.body.contains("no microphone"), "{notice:?}");
+        }
         assert_eq!(ask(&mut t.daemon, Request::Stop), Response::ok("idle"));
         assert!(
             t.queued.try_recv().is_err(),
@@ -1680,6 +1788,25 @@ profiles:
         t.mic.0.borrow_mut().fail_start = false;
         let r = ask(&mut t.daemon, start("alpha"));
         assert_eq!(r, Response::ok("recording (alpha)"));
+        assert!(notices(&t).is_empty());
+        // A toggle that stops answers as before.
+        let r = ask(&mut t.daemon, toggle("alpha"));
+        assert!(r.ok, "{r:?}");
+    }
+
+    #[test]
+    fn a_shortcut_whose_recording_cannot_start_is_notified_not_answered() {
+        let mut t = rig(CONFIG);
+        t.mic.0.borrow_mut().fail_start = true;
+        t.daemon.input(Input::Toggle { profile: 1 });
+        let shown = notices(&t);
+        assert_eq!(shown.len(), 1);
+        assert!(shown[0].body.contains("no microphone"), "{:?}", shown[0]);
+        // A later request that starts nothing is not answered with it.
+        let r = ask(&mut t.daemon, Request::Stop);
+        assert_eq!(r, Response::ok("idle"));
+        let r = ask(&mut t.daemon, start("nobody"));
+        assert!(r.message.contains("unknown profile"), "{r:?}");
     }
 
     #[test]
@@ -1926,8 +2053,12 @@ profiles:
         t.mic.0.borrow_mut().recorded = Some(vec![0.0; MODEL_RATE as usize * 2]);
         ask(&mut t.daemon, start("alpha"));
         let _ = sent(&t);
+        // The stop fails with what to check, like a start that cannot record.
         let r = ask(&mut t.daemon, Request::Stop);
-        assert_eq!(r, Response::ok("idle"));
+        assert_eq!(
+            r,
+            Response::error("the fake microphone delivered only digital silence")
+        );
         // Nothing to transcribe, and the worker forgets the live recording.
         let messages = sent(&t);
         assert!(
@@ -1937,14 +2068,43 @@ profiles:
         );
         assert_eq!(bar(&t), Some("ERR"));
         assert_eq!(t.daemon.status().pending_jobs, 0);
+        // The desktop says what to check.
+        let shown = notices(&t);
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].level, notify::Level::Error);
+        assert!(shown[0].summary.contains("alpha"), "{:?}", shown[0]);
+        assert_eq!(
+            shown[0].body,
+            "the fake microphone delivered only digital silence"
+        );
+
+        // A toggle that stops a silent recording fails alike.
+        let r = ask(&mut t.daemon, toggle("alpha"));
+        assert_eq!(r, Response::ok("recording (alpha)"));
+        let r = ask(&mut t.daemon, toggle("alpha"));
+        assert!(!r.ok, "{r:?}");
+        assert_eq!(
+            r.message,
+            "the fake microphone delivered only digital silence"
+        );
+        assert_eq!(notices(&t).len(), 1);
+
+        // A shortcut that stops one shows it on the desktop only: the next
+        // request is not answered with it.
+        t.daemon.input(Input::Toggle { profile: 0 });
+        t.daemon.input(Input::Toggle { profile: 0 });
+        assert_eq!(notices(&t).len(), 1);
+        assert_eq!(ask(&mut t.daemon, Request::Stop), Response::ok("idle"));
 
         // The next recording with sound in it is transcribed as usual.
         t.mic.0.borrow_mut().recorded = None;
+        let _ = sent(&t);
         ask(&mut t.daemon, start("alpha"));
-        ask(&mut t.daemon, Request::Stop);
+        let r = ask(&mut t.daemon, Request::Stop);
+        assert_eq!(r, Response::ok("transcribing"));
         let jobs = queued_jobs(&t);
         assert_eq!(jobs.len(), 1);
-        assert_eq!(jobs[0].id, 2);
+        assert_eq!(jobs[0].id, 4);
     }
 
     #[test]
@@ -2242,6 +2402,7 @@ profiles:
                 save_audio: None,
             },
             cancel: CancelFlag::default(),
+            notifier: Notifier::default(),
         };
         WorkerRig {
             worker: Worker::new(pipeline, HashMap::new(), false, Duration::from_secs(60)),
@@ -2595,6 +2756,67 @@ profiles:
         assert_eq!(t.daemon.failed, 2);
         let r = ask(&mut t.daemon, last(LastDelivery::Print));
         assert_eq!(r, Response::print("lost words"));
+
+        // One notification per failure, naming the cause; the delivery one
+        // points at `diktat last`.
+        let shown = notices(&t);
+        assert_eq!(shown.len(), 2, "{shown:?}");
+        assert!(shown.iter().all(|n| n.level == notify::Level::Error));
+        assert!(!shown[0].body.contains("cannot paste"), "{:?}", shown[0]);
+        assert!(shown[0].body.contains("log"), "{:?}", shown[0]);
+        assert!(shown[0].body.contains("diktat last"), "{:?}", shown[0]);
+        assert!(
+            shown[1].body.contains("cannot transcribe"),
+            "{:?}",
+            shown[1]
+        );
+        assert_ne!(shown[0].summary, shown[1].summary);
+    }
+
+    #[test]
+    fn notifications_never_carry_the_dictated_text() {
+        for keep_last in [true, false] {
+            let config = format!("{LAST_CONFIG}\n").replace(
+                "  append_trailing_space: true\n",
+                &format!("  append_trailing_space: true\n  keep_last: {keep_last}\n"),
+            );
+            let mut t = rig(&config);
+            t.daemon
+                .report(delivered_from(1, "alpha", text("pasted words")));
+            assert!(notices(&t).is_empty(), "a delivery shows nothing");
+            t.daemon.report(delivered_from(
+                2,
+                "alpha",
+                Ok(Outcome::DeliveryFailed {
+                    text: "the secret plan".into(),
+                    error: "output.script failed: cannot handle 'the secret plan'".into(),
+                }),
+            ));
+            let shown = notices(&t);
+            assert_eq!(shown.len(), 1);
+            assert!(!shown[0].body.contains("secret"), "{:?}", shown[0]);
+            assert!(!shown[0].summary.contains("secret"), "{:?}", shown[0]);
+            assert!(shown[0].body.contains("log"), "{:?}", shown[0]);
+            // `diktat last` is pointed at only when it has the text.
+            assert_eq!(
+                shown[0].body.contains("diktat last"),
+                keep_last,
+                "{:?}",
+                shown[0]
+            );
+        }
+    }
+
+    #[test]
+    fn the_same_failure_twice_is_notified_alike_so_it_replaces_the_first() {
+        let mut t = rig(CONFIG);
+        for id in 1..=2 {
+            t.daemon
+                .report(report(id, Err(anyhow::anyhow!("no such model"))));
+        }
+        let shown = notices(&t);
+        assert_eq!(shown.len(), 2);
+        assert_eq!(shown[0], shown[1]);
     }
 
     #[test]
@@ -2725,7 +2947,7 @@ profiles:
         let shared = Arc::new(Mutex::new(Typed::default()));
         let (deliveries, rx) = mpsc::channel();
         let sink = shared.clone();
-        let thread = std::thread::spawn(move || deliver_all(rx, sink));
+        let thread = std::thread::spawn(move || deliver_all(rx, sink, Notifier::default()));
         let transcript = Transcript {
             profile: "beta".into(),
             text: "some words".into(),
@@ -2749,8 +2971,17 @@ profiles:
         // The trailing space of the output, as for a dictation.
         assert_eq!(shared.lock().unwrap().0, ["some words "]);
 
-        let r = deliver(&mut FailingSink, &transcript, &output);
+        let (notifier, notices) = Notifier::channel();
+        let r = deliver(&mut FailingSink, &transcript, &output, &notifier);
         assert!(!r.ok, "{r:?}");
         assert!(r.message.contains("not found"), "{r:?}");
+        // The desktop shows it too, for a `diktat last` bound to a key.
+        let notice = notices.try_recv().unwrap();
+        assert_eq!(notice.level, notify::Level::Error);
+        assert!(
+            notice.body.contains("the details are in the log"),
+            "{notice:?}"
+        );
+        assert!(!notice.body.contains("some words"), "{notice:?}");
     }
 }

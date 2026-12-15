@@ -16,6 +16,7 @@ optdepends=(
   'xdotool: paste or type the text into X11 windows (default output methods)'
   'pipewire-alsa: microphone access through PipeWire'
   'pulseaudio-alsa: microphone access through PulseAudio'
+  'notification-daemon: desktop notifications of errors and warnings (dunst, mako, ...)'
   'vulkan-icd-loader: GPU acceleration when built with the vulkan feature'
 )
 # The native speech engine is a static library built by cmake and linked by

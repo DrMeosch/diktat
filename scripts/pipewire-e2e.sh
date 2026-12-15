@@ -9,18 +9,22 @@
 # private session, the ALSA default device of pipewire-alsa and of the ALSA
 # PulseAudio plugin (the two ways the ALSA default reaches PipeWire), the mute
 # switch and volume of the default source as wpctl sets them, the ALSA JACK
-# plugin that `diktat devices` loads, `diktat record`, `diktat check`, and
-# dictation through the daemon with the external-script output.
+# plugin that `diktat devices` loads, `diktat record`, `diktat check`,
+# dictation through the daemon with the external-script output, the answer
+# of `diktat start` when the recording cannot start, and the desktop
+# notifications on the session bus.
 #
 # What is simulated: the microphone is a PipeWire source that records what is
 # played into a null sink, and tests/fixtures/jfk.wav is played into it in
 # real time. A microphone that delivers digital silence is the monitor of a
 # second null sink that nothing plays into. The status bar is the status file.
+# The desktop's notification service is a small Python one on the private
+# session bus that writes down what it is asked to show.
 #
 # Needs: pipewire, wireplumber, pipewire-pulse, pipewire-alsa, wpctl,
 # pulseaudio-utils (pactl, paplay), dbus-daemon, the ALSA PulseAudio and JACK
 # plugins (libasound2-plugins on Debian/Ubuntu), libjack (libjack-jackd2-0),
-# python3 and network access to Hugging Face. Everything the test writes stays
+# python3 with PyGObject (python3-gi) and network access to Hugging Face. Everything the test writes stays
 # in one temporary directory, which is also HOME for the run.
 #
 # Environment:
@@ -46,6 +50,8 @@ done
     { echo "missing libjack.so.0 (libjack-jackd2-0)" >&2; exit 2; }
 grep -rlF 'type jack' /etc/alsa/conf.d /usr/share/alsa/alsa.conf.d >/dev/null 2>&1 ||
     { echo "missing the ALSA JACK plugin configuration (libasound2-plugins)" >&2; exit 2; }
+python3 -c 'from gi.repository import Gio' 2>/dev/null ||
+    { echo "missing PyGObject (python3-gi) for the notification service" >&2; exit 2; }
 
 if [ -n "${DIKTAT_E2E_DIR:-}" ]; then
     mkdir -p "$DIKTAT_E2E_DIR"
@@ -71,6 +77,7 @@ chmod 700 "$XDG_RUNTIME_DIR"
 daemon_log=$work/daemon.log
 daemon_pid=
 dbus_pid=
+notifications_pid=
 server_pids=()
 failures=0
 
@@ -86,13 +93,13 @@ cleanup() {
         kill -TERM "$daemon_pid" 2>/dev/null || true
         wait "$daemon_pid" 2>/dev/null || true
     fi
-    for pid in "${server_pids[@]}"; do
+    for pid in "${server_pids[@]}" $notifications_pid; do
         kill "$pid" 2>/dev/null || true
         wait "$pid" 2>/dev/null || true
     done
     [ -z "$dbus_pid" ] || kill "$dbus_pid" 2>/dev/null || true
     if [ "$status" -ne 0 ] || [ "$failures" -ne 0 ]; then
-        for log in daemon pipewire wireplumber pipewire-pulse; do
+        for log in daemon pipewire wireplumber pipewire-pulse notification-service; do
             step "$log log"
             cat "$work/$log.log" 2>/dev/null || true
         done
@@ -127,6 +134,123 @@ bar_is() { [ "$(bar_text)" = "$1" ]; }
 bar_awaits() { await bar_is "$1"; }
 typed_lines() { [ -f "$out" ] && wc -l <"$out" || echo 0; }
 
+# The desktop's notification service: what diktat asks it to show goes to
+# $notified, one JSON object per line.
+notified=$work/notifications.jsonl
+cat >"$work/notification-service.py" <<'EOF'
+"""A desktop notification service (org.freedesktop.Notifications) that
+writes down each notification instead of showing it."""
+import json
+import sys
+
+from gi.repository import Gio, GLib
+
+INTERFACE = """
+<node>
+  <interface name="org.freedesktop.Notifications">
+    <method name="GetCapabilities"><arg type="as" direction="out"/></method>
+    <method name="Notify">
+      <arg type="s"/><arg type="u"/><arg type="s"/><arg type="s"/><arg type="s"/>
+      <arg type="as"/><arg type="a{sv}"/><arg type="i"/>
+      <arg type="u" direction="out"/>
+    </method>
+    <method name="CloseNotification"><arg type="u"/></method>
+    <method name="GetServerInformation">
+      <arg type="s" direction="out"/><arg type="s" direction="out"/>
+      <arg type="s" direction="out"/><arg type="s" direction="out"/>
+    </method>
+  </interface>
+</node>
+"""
+log, ready = sys.argv[1], sys.argv[2]
+last_id = 0
+
+
+def call(connection, sender, path, interface, method, parameters, invocation):
+    global last_id
+    if method == "GetCapabilities":
+        invocation.return_value(GLib.Variant("(as)", (["body"],)))
+    elif method == "GetServerInformation":
+        info = ("diktat-e2e-notifications", "diktat", "1.0", "1.2")
+        invocation.return_value(GLib.Variant("(ssss)", info))
+    elif method == "Notify":
+        app, replaces, icon, summary, body, actions, hints, timeout = parameters.unpack()
+        if replaces == 0:
+            last_id += 1
+        shown = replaces or last_id
+        record = {
+            "id": shown,
+            "replaces": replaces,
+            "app": app,
+            "icon": icon,
+            "summary": summary,
+            "body": body,
+            "urgency": hints.get("urgency"),
+            "timeout": timeout,
+        }
+        with open(log, "a") as f:
+            f.write(json.dumps(record) + "\n")
+        invocation.return_value(GLib.Variant("(u)", (shown,)))
+    else:
+        invocation.return_value(None)
+
+
+def bus_acquired(connection, name):
+    info = Gio.DBusNodeInfo.new_for_xml(INTERFACE).interfaces[0]
+    connection.register_object("/org/freedesktop/Notifications", info, call, None, None)
+
+
+def name_acquired(connection, name):
+    open(ready, "w").close()
+
+
+def name_lost(connection, name):
+    sys.exit("cannot own the name " + name)
+
+
+Gio.bus_own_name(
+    Gio.BusType.SESSION,
+    "org.freedesktop.Notifications",
+    Gio.BusNameOwnerFlags.NONE,
+    bus_acquired,
+    name_acquired,
+    name_lost,
+)
+GLib.MainLoop().run()
+EOF
+start_notification_service() {
+    rm -f "$work/notification-service.ready"
+    python3 "$work/notification-service.py" "$notified" "$work/notification-service.ready" \
+        >>"$work/notification-service.log" 2>&1 &
+    notifications_pid=$!
+    await test -e "$work/notification-service.ready" ||
+        { fail "the notification service did not start"; exit 1; }
+}
+stop_notification_service() {
+    kill "$notifications_pid" 2>/dev/null || true
+    wait "$notifications_pid" 2>/dev/null || true
+    notifications_pid=
+}
+# The notifications whose summary starts with $1, one per line:
+# "<id> <id it replaces> <urgency> <body>".
+notifications() {
+    python3 - "$notified" "$1" <<'EOF'
+import json, sys
+path, summary = sys.argv[1], sys.argv[2]
+try:
+    lines = open(path).read().splitlines()
+except FileNotFoundError:
+    lines = []
+for n in map(json.loads, lines):
+    if n["summary"].startswith(summary):
+        print(n["id"], n["replaces"], n["urgency"], n["body"])
+EOF
+}
+notified_count() { notifications "$1" | wc -l; }
+# Wait up to 10 s for at least $2 notifications whose summary starts with $1.
+notified_at_least() { [ "$(notified_count "$1")" -ge "$2" ]; }
+notified_awaits() { await notified_at_least "$1" "$2"; }
+
 # Wait until no recording is queued or being transcribed.
 wait_idle() {
     local deadline=$((SECONDS + 300))
@@ -140,7 +264,23 @@ wait_idle() {
 # ---------------------------------------------------------------------------
 step "PipeWire session"
 # ---------------------------------------------------------------------------
-dbus_pid=$(dbus-daemon --session --address="unix:path=$XDG_RUNTIME_DIR/bus" --fork --print-pid)
+# A bus with no service directories, so that no notification daemon
+# installed on the host is started on demand.
+cat >"$work/session-bus.conf" <<EOF
+<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>session</type>
+  <listen>unix:path=$XDG_RUNTIME_DIR/bus</listen>
+  <auth>EXTERNAL</auth>
+  <policy context="default">
+    <allow send_destination="*" eavesdrop="true"/>
+    <allow eavesdrop="true"/>
+    <allow own="*"/>
+  </policy>
+</busconfig>
+EOF
+dbus_pid=$(dbus-daemon --config-file="$work/session-bus.conf" --fork --print-pid)
 export DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus
 pipewire >"$work/pipewire.log" 2>&1 &
 server_pids+=($!)
@@ -171,6 +311,13 @@ cat >"$work/typed.sh" <<'EOF'
 printf '%s\t%s\n' "$1" "$(cat)" >>"$DIKTAT_E2E_OUT"
 EOF
 chmod +x "$work/typed.sh"
+cat >"$work/failing.sh" <<'EOF'
+#!/bin/sh
+# An output script that fails and says why with the text it was given.
+echo "cannot handle: $(cat)" >&2
+exit 1
+EOF
+chmod +x "$work/failing.sh"
 export DIKTAT_E2E_OUT=$out
 cat >"$XDG_CONFIG_HOME/diktat/config.yml" <<EOF
 output:
@@ -180,6 +327,12 @@ profiles:
   dictate:
     model: $model
     language: en
+  failing:
+    model: $model
+    language: en
+    output:
+      method: external_script
+      script: $work/failing.sh
 status:
   icons: {recording: REC, transcribing: BUSY, error: ERR, idle: IDLE}
   signal: null
@@ -284,6 +437,27 @@ microphone_checks pulse-plugin 'the sound server'
 rm "$HOME/.asoundrc"
 
 # ---------------------------------------------------------------------------
+step "diktat check and the desktop's notification service"
+# ---------------------------------------------------------------------------
+run "$bin" check >"$work/check-no-service.txt" 2>&1 || true
+cat "$work/check-no-service.txt"
+if grep -F "warning: desktop notifications cannot be shown: no notification service runs on the session bus" "$work/check-no-service.txt" >/dev/null &&
+    grep -F 'import-environment DBUS_SESSION_BUS_ADDRESS' "$work/check-no-service.txt" >/dev/null; then
+    pass "check warned that no notification service runs, and how to reach one"
+else
+    fail "check did not warn that no notification service runs"
+fi
+start_notification_service
+run "$bin" check >"$work/check-service.txt" 2>&1 || true
+cat "$work/check-service.txt"
+if grep -E '^desktop notifications: errors and warnings, .*, by diktat-e2e-notifications 1\.0$' "$work/check-service.txt" >/dev/null &&
+    ! grep -F 'warning: desktop notifications' "$work/check-service.txt" >/dev/null; then
+    pass "check named the notification service and the settings"
+else
+    fail "check did not name the notification service"
+fi
+
+# ---------------------------------------------------------------------------
 step "daemon, started while the default source is muted"
 # ---------------------------------------------------------------------------
 run "$bin" models download
@@ -302,7 +476,37 @@ if grep -F "microphone \`$mic\`: the default source of PipeWire is muted; unmute
 else
     fail "the daemon did not warn at the start that the source is muted"
 fi
-run "$bin" start dictate || true
+if notified_awaits "Microphone off" 1 &&
+    notifications "Microphone off" | grep -F "the default source of PipeWire is muted; unmute it with" >/dev/null; then
+    pass "the desktop showed the warning that the source is muted"
+else
+    fail "the desktop did not show the warning that the source is muted"
+fi
+muted_reply="error: cannot record: microphone \`$mic\`: the default source of PipeWire is muted; unmute it with \`wpctl set-mute @DEFAULT_AUDIO_SOURCE@ 0\` or \`pactl set-source-mute @DEFAULT_SOURCE@ 0\`"
+for request in start toggle; do
+    if run "$bin" "$request" dictate >"$work/$request-muted.txt" 2>&1; then
+        fail "$request succeeded with the source muted"
+    elif grep -Fx "$muted_reply" "$work/$request-muted.txt" >/dev/null; then
+        pass "$request failed and said why the recording cannot start"
+    else
+        fail "$request did not say why the recording cannot start"
+    fi
+    cat "$work/$request-muted.txt"
+done
+run notifications "Cannot record (dictate)"
+if notified_awaits "Cannot record (dictate)" 2 &&
+    [ "$(notifications "Cannot record (dictate)" | grep -cF "the default source of PipeWire is muted; unmute it with")" -eq 2 ]; then
+    pass "the desktop showed why the recording cannot start"
+else
+    fail "the desktop did not show why the recording cannot start"
+fi
+read -r first_id _ < <(notifications "Cannot record (dictate)" | sed -n 1p) || true
+read -r _ replaced _ < <(notifications "Cannot record (dictate)" | sed -n 2p) || true
+if [ -n "$first_id" ] && [ "$replaced" = "$first_id" ]; then
+    pass "the same error again replaced its notification instead of adding one"
+else
+    fail "the same error again did not replace its notification (${first_id:-none}, ${replaced:-none})"
+fi
 if [ "$(status_field state)" = idle ] &&
     grep -F "[dictate] cannot record: microphone \`$mic\`: the default source of PipeWire is muted" "$daemon_log" >/dev/null &&
     bar_awaits ERR; then
@@ -332,14 +536,79 @@ step "dictation from a default source that delivers digital silence"
 run pactl set-default-source diktat_quiet.monitor
 run "$bin" start dictate
 sleep 2
-run "$bin" stop
+if run "$bin" stop 2>"$work/stop-silence.txt"; then
+    fail "stop succeeded after a recording of digital silence"
+elif grep -F "error: the microphone \`$mic\` delivered only digital silence: " "$work/stop-silence.txt" >/dev/null; then
+    pass "stop failed with what to check after a recording of digital silence"
+else
+    fail "stop failed without saying why after a recording of digital silence: $(cat "$work/stop-silence.txt")"
+fi
 if grep -F "[dictate] the microphone \`$mic\` delivered only digital silence" "$daemon_log" >/dev/null &&
     bar_awaits ERR && [ "$(status_field pending_jobs)" = 0 ] && [ "$(typed_lines)" -eq 1 ]; then
     pass "digital silence was reported as a microphone problem, not transcribed"
 else
     fail "digital silence was not reported as a microphone problem (bar: $(bar_text))"
 fi
+if notified_awaits "The microphone records only silence (dictate)" 1 &&
+    notifications "The microphone records only silence (dictate)" |
+    grep -F "the microphone \`$mic\` delivered only digital silence" >/dev/null; then
+    pass "the desktop showed that the microphone delivers only digital silence"
+else
+    fail "the desktop did not show that the microphone delivers only digital silence"
+fi
 run pactl set-default-source diktat_mic
+
+step "dictation whose output script fails and quotes the transcript"
+run "$bin" start failing
+speak
+sleep 0.5
+run "$bin" stop
+wait_idle
+if notified_awaits "Text not delivered (failing)" 1 &&
+    notifications "Text not delivered (failing)" |
+    grep -F "the details are in the log" >/dev/null; then
+    pass "the desktop showed that the text was not delivered, and where the details are"
+else
+    fail "the desktop did not show that the text was not delivered"
+fi
+if grep -F "cannot handle:" "$daemon_log" >/dev/null; then
+    pass "the log keeps the script's message"
+else
+    fail "the log does not hold the script's message"
+fi
+
+step "desktop notifications"
+run cat "$notified"
+if [ "$(notifications "" | wc -l)" -eq "$(grep -c '"app": "diktat"' "$notified")" ]; then
+    pass "every notification comes from diktat"
+else
+    fail "a notification does not name diktat as its application"
+fi
+if normalize <"$notified" | grep -F "$(echo "$phrase" | cut -d' ' -f1-3)" >/dev/null; then
+    fail "a notification carries dictated text"
+else
+    pass "no notification carries dictated text"
+fi
+
+step "errors while the notification service is gone"
+stop_notification_service
+run wpctl set-mute @DEFAULT_AUDIO_SOURCE@ 1
+before=$SECONDS
+for attempt in 1 2 3; do
+    run "$bin" start dictate 2>&1 || true
+done
+run wpctl set-mute @DEFAULT_AUDIO_SOURCE@ 0
+if [ $((SECONDS - before)) -le 5 ] && [ "$(status_field state)" = idle ]; then
+    pass "the daemon answered at once without a notification service"
+else
+    fail "the daemon answered slowly without a notification service ($((SECONDS - before)) s)"
+fi
+gone=$(grep -cF "desktop notifications cannot be shown" "$daemon_log" || true)
+if [ "$gone" -eq 1 ]; then
+    pass "the missing notification service was logged once"
+else
+    fail "the missing notification service was logged $gone times, expected once"
+fi
 if grep -iE 'jack|cannot connect' "$daemon_log" >/dev/null; then
     fail "the daemon log holds JACK messages"
 else

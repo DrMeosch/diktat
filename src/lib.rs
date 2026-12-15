@@ -20,6 +20,7 @@ pub mod hotkey;
 pub mod last;
 pub mod live;
 pub mod llm;
+pub mod notify;
 pub mod output;
 pub mod pipeline;
 pub mod speech;
@@ -63,6 +64,7 @@ mod tests {
         assert_eq!(text, defaults.text);
         assert_eq!(config.defaults, defaults.defaults);
         assert_eq!(config.status, defaults.status);
+        assert_eq!(config.notifications, defaults.notifications);
 
         let resolved = config.resolve_with(&|_| None).unwrap();
         assert_eq!(resolved.default_profile, "fast");

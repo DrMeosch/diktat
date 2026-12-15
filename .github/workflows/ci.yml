@@ -10,8 +10,9 @@
 #               speech-to-text tests with each downloaded model. Logs, recordings and transcripts are kept as the
 #               `e2e` artifact.
 #   pipewire_e2e  the release binary's microphone path on PipeWire, in a private PipeWire session: the ALSA
-#                 default device, a muted source, digital silence and a dictation (scripts/pipewire-e2e.sh). Logs,
-#                 recordings and transcripts are kept as the `pipewire-e2e` artifact.
+#                 default device, a muted source, digital silence, a dictation and the desktop notifications of
+#                 these errors on the private session bus (scripts/pipewire-e2e.sh). Logs, recordings and
+#                 transcripts are kept as the `pipewire-e2e` artifact.
 #   cuda        clippy and a build of every target of the `cuda` build (NVIDIA GPUs) inside NVIDIA's CUDA devel image,
 #               compile only: nothing CUDA can run without an NVIDIA GPU. The kernels are compiled for one GPU
 #               architecture (CUDA_ARCHITECTURES) to keep the job short.
@@ -274,12 +275,13 @@ jobs:
       - name: Keep the run's files outside the checkout
         run: echo "DIKTAT_E2E_DIR=$RUNNER_TEMP/pipewire-e2e-run" >> "$GITHUB_ENV"
       # libjack and the ALSA JACK plugin (in libasound2-plugins) are what print JACK errors on many desktops.
-      - name: Install the ALSA headers, PipeWire and libjack
+      # PyGObject runs the test's desktop notification service on the session bus.
+      - name: Install the ALSA headers, PipeWire, libjack and PyGObject
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends \
             libasound2-dev libasound2-plugins pipewire pipewire-pulse pipewire-alsa wireplumber \
-            pulseaudio-utils dbus libjack-jackd2-0
+            pulseaudio-utils dbus libjack-jackd2-0 python3-gi
       - name: Install the Rust toolchain
         run: |
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update

@@ -10,8 +10,9 @@
 # the text filter that rewrites one profile's text before that output,
 # the status file and signal for status bars, the last transcript delivered
 # again after a restart of the daemon (`diktat last`), the warnings for a
-# microphone that delivers only digital silence or whose source is muted, and
-# the shutdown.
+# microphone that delivers only digital silence or whose source is muted, the
+# answer of `diktat start` when the recording cannot start, a daemon without
+# a desktop notification service, and the shutdown.
 #
 # What is simulated: the microphone is a PulseAudio null sink whose monitor is
 # the default recording device, and tests/fixtures/jfk.wav is played into it
@@ -19,6 +20,8 @@
 # zeros played into it, and a quiet room is low noise. scripts/pipewire-e2e.sh runs the microphone part on
 # PipeWire. Shortcuts are replaced by the control socket and SIGUSR2,
 # because they need an X server (`cargo test --test x11` covers them on Xvfb).
+# There is no session bus, so no notification service: scripts/pipewire-e2e.sh
+# runs one.
 # The status bar is a script that counts the signals it gets.
 #
 # Needs: pulseaudio, pulseaudio-utils (pactl, paplay), the ALSA PulseAudio
@@ -62,6 +65,8 @@ export HOME=$work/home
 export XDG_CONFIG_HOME=$HOME/.config XDG_DATA_HOME=$HOME/.local/share XDG_RUNTIME_DIR=$work/run
 # JOURNAL_STREAM: under systemd diktat leaves timestamps to journald; here they belong in the log.
 unset DISPLAY WAYLAND_DISPLAY PULSE_SERVER JOURNAL_STREAM
+# Desktop notifications must not reach the desktop of whoever runs the test.
+export DBUS_SESSION_BUS_ADDRESS=unix:path=$work/run/no-bus
 out=$work/typed.tsv
 # A directory kept from an earlier run must not add to this run's results.
 rm -rf "$work/audio" "$out"
@@ -471,7 +476,13 @@ sleep 0.5
 run "$bin" toggle socket
 sleep 2
 signals=$(bar_signals)
-run "$bin" toggle
+if run "$bin" toggle 2>"$work/toggle-silence.txt"; then
+    fail "the toggle that stopped a recording of digital silence succeeded"
+elif grep -F "error: the microphone \`Default Audio Device\` delivered only digital silence: " "$work/toggle-silence.txt" >/dev/null; then
+    pass "the toggle that stopped a recording of digital silence failed with what to check"
+else
+    fail "the toggle that stopped a recording of digital silence failed without saying why: $(cat "$work/toggle-silence.txt")"
+fi
 wait "$player"
 if grep -F "[socket] the microphone \`Default Audio Device\` delivered only digital silence" "$daemon_log" >/dev/null &&
     [ "$(status_field pending_jobs)" = 0 ] && [ "$(typed_lines)" -eq 2 ]; then
@@ -490,7 +501,14 @@ done
 step "start, with the default source muted"
 run pactl set-source-mute diktat_mic.monitor 1
 signals=$(bar_signals)
-run "$bin" start socket
+if run "$bin" start socket 2>"$work/start-muted.txt"; then
+    fail "start succeeded with the source muted"
+elif grep -Fx "error: cannot record: microphone \`Default Audio Device\`: the default source of the sound server is muted; unmute it with \`wpctl set-mute @DEFAULT_AUDIO_SOURCE@ 0\` or \`pactl set-source-mute @DEFAULT_SOURCE@ 0\`" "$work/start-muted.txt" >/dev/null; then
+    pass "start failed and said why the recording cannot start"
+else
+    fail "start did not say why the recording cannot start"
+fi
+cat "$work/start-muted.txt"
 run pactl set-source-mute diktat_mic.monitor 0
 if [ "$(status_field state)" = idle ] &&
     grep -F "[socket] cannot record: microphone \`Default Audio Device\`: the default source of the sound server is muted; unmute it with \`wpctl set-mute @DEFAULT_AUDIO_SOURCE@ 0\` or \`pactl set-source-mute @DEFAULT_SOURCE@ 0\`" "$daemon_log" >/dev/null; then
@@ -574,6 +592,16 @@ fi
 run kill -TERM "$daemon_pid"
 wait "$daemon_pid" || fail "the restarted daemon exited with status $?"
 daemon_pid=
+
+step "without a desktop notification service"
+# The errors above were for the desktop too; each daemon said once that it
+# cannot show them, and went on.
+missing=$(grep -cF "desktop notifications cannot be shown" "$daemon_log" || true)
+if [ "$missing" -le 2 ] && [ "$missing" -ge 1 ]; then
+    pass "each daemon logged the missing notification service at most once"
+else
+    fail "the missing notification service was logged $missing times"
+fi
 
 step "daemon log"
 cat "$daemon_log"

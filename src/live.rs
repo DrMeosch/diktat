@@ -601,7 +601,9 @@ pub(crate) mod testing {
             }
             let probs: Vec<f32> = self
                 .pending
-                .chunks_exact(FRAME)
+                .as_chunks::<FRAME>()
+                .0
+                .iter()
                 .map(|f| {
                     if f.iter().sum::<f32>() > 0.0 {
                         1.0
