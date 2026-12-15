@@ -272,7 +272,7 @@ struct Connected {
 
 async fn name_owner(proxy: &zbus::Proxy<'_>) -> zbus::Result<String> {
     let bus = zbus::fdo::DBusProxy::new(proxy.connection()).await?;
-    let name = zbus::names::BusName::try_from(DESTINATION).map_err(zbus::Error::from)?;
+    let name = zbus::names::BusName::try_from(DESTINATION)?;
     let owner = bus.get_name_owner(name).await.map_err(zbus::Error::from)?;
     Ok(owner.to_string())
 }

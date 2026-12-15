@@ -582,8 +582,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::notify;
     use crate::config::{Activation, FilterConfig, OutputMethod};
+    use crate::notify;
     use anyhow::anyhow;
     use std::cell::RefCell;
     use std::rc::Rc;

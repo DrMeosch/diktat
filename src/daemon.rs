@@ -1520,9 +1520,9 @@ fn dispatch_hotkey<M: Microphone>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::notify;
     use crate::config::Config;
     use crate::hotkey::Matcher;
+    use crate::notify;
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -2978,7 +2978,10 @@ profiles:
         // The desktop shows it too, for a `diktat last` bound to a key.
         let notice = notices.try_recv().unwrap();
         assert_eq!(notice.level, notify::Level::Error);
-        assert!(notice.body.contains("the details are in the log"), "{notice:?}");
+        assert!(
+            notice.body.contains("the details are in the log"),
+            "{notice:?}"
+        );
         assert!(!notice.body.contains("some words"), "{notice:?}");
     }
 }
