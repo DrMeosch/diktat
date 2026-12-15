@@ -717,6 +717,7 @@ fn transcribe(cli: &Cli, args: &TranscribeArgs) -> Result<()> {
                 println!("{text}");
             }
         }
+        Outcome::DeliveryFailed { error, .. } => bail!("{error}"),
         Outcome::NoSpeech => eprintln!("no speech detected"),
         Outcome::EmptyTranscript => eprintln!("the model returned no text"),
         Outcome::Cancelled => eprintln!("cancelled"),

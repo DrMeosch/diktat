@@ -172,6 +172,9 @@ pub enum Outcome {
         raw: String,
         post_processed: bool,
     },
+    /// The text was produced but the output failed to deliver it, wholly or
+    /// in part. It is still the last transcript.
+    DeliveryFailed { text: String, error: String },
     /// VAD found no speech, the recording was empty, or the transcript was
     /// only one of `text.silence_phrases`.
     NoSpeech,
@@ -404,7 +407,12 @@ where
         if profile.output.append_trailing_space {
             out_text.push(' ');
         }
-        self.sink.emit(&out_text, &profile.output, &profile.name)?;
+        if let Err(e) = self.sink.emit(&out_text, &profile.output, &profile.name) {
+            return Ok(Outcome::DeliveryFailed {
+                text: final_text,
+                error: format!("{e:#}"),
+            });
+        }
         log::info!(
             "[{}] {} chars in {:.2}s{}",
             profile.name,
@@ -1111,10 +1119,13 @@ mod tests {
     }
 
     #[test]
-    fn sink_error_is_reported() {
+    fn sink_error_is_reported_with_the_text() {
         let (mut p, _) = pipeline();
         p.sink.fail = true;
-        assert!(p.process(&job(&p, profile())).is_err());
+        assert!(matches!(
+            p.process(&job(&p, profile())).unwrap(),
+            Outcome::DeliveryFailed { text, .. } if !text.is_empty()
+        ));
     }
 
     #[test]

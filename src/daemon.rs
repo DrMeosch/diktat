@@ -938,6 +938,10 @@ impl<M: Microphone> Daemon<M> {
                 self.completed += 1;
                 self.last.set(&report.profile, &text);
             }
+            Ok(Outcome::DeliveryFailed { text, error }) => {
+                self.last.set(&report.profile, &text);
+                self.fail(&report.profile, &error);
+            }
             Ok(Outcome::NoSpeech) => log::info!("[{}] no speech detected", report.profile),
             Ok(Outcome::EmptyTranscript) => {
                 log::info!("[{}] the model returned no text", report.profile)
@@ -945,14 +949,16 @@ impl<M: Microphone> Daemon<M> {
             Ok(Outcome::Cancelled) => {
                 log::info!("[{}] job {} cancelled", report.profile, report.id)
             }
-            Err(e) => {
-                self.failed += 1;
-                log::error!("[{}] {e:#}", report.profile);
-                self.feedback.play(Cue::Cancel);
-                self.status_bar.error(Instant::now());
-            }
+            Err(e) => self.fail(&report.profile, &format!("{e:#}")),
         }
         self.show_status();
+    }
+
+    fn fail(&mut self, profile: &str, error: &str) {
+        self.failed += 1;
+        log::error!("[{profile}] {error}");
+        self.feedback.play(Cue::Cancel);
+        self.status_bar.error(Instant::now());
     }
 
     fn status(&self) -> Status {
@@ -2471,7 +2477,7 @@ profiles:
             Ok(Outcome::NoSpeech),
             Ok(Outcome::EmptyTranscript),
             Ok(Outcome::Cancelled),
-            Err(anyhow::anyhow!("cannot paste")),
+            Err(anyhow::anyhow!("cannot transcribe")),
             text(""),
         ] {
             t.daemon.report(delivered_from(3, "alpha", outcome));
@@ -2482,6 +2488,33 @@ profiles:
         // The status never shows the text.
         let status = serde_json::to_string(&t.daemon.status()).unwrap();
         assert!(!status.contains("second words"), "{status}");
+    }
+
+    #[test]
+    fn a_failed_delivery_still_becomes_the_last_transcript() {
+        let mut t = rig(LAST_CONFIG);
+        t.daemon
+            .report(delivered_from(1, "alpha", text("pasted words")));
+        t.daemon.report(delivered_from(
+            2,
+            "alpha",
+            Ok(Outcome::DeliveryFailed {
+                text: "lost words".into(),
+                error: "cannot paste".into(),
+            }),
+        ));
+        assert_eq!(t.daemon.failed, 1);
+        let r = ask(&mut t.daemon, last(LastDelivery::Print));
+        assert_eq!(r, Response::print("lost words"));
+
+        t.daemon.report(delivered_from(
+            3,
+            "alpha",
+            Err(anyhow::anyhow!("cannot transcribe")),
+        ));
+        assert_eq!(t.daemon.failed, 2);
+        let r = ask(&mut t.daemon, last(LastDelivery::Print));
+        assert_eq!(r, Response::print("lost words"));
     }
 
     #[test]

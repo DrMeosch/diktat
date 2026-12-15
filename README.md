@@ -226,8 +226,9 @@ as a dictation. With `stdout` the text is printed by `diktat last` itself;
 started with `--dry-run` prints it too.
 
 The last transcript is the text as it was delivered, after clean-up and
-post-processing. A recording without speech, a cancelled or failed dictation
-and `diktat transcribe` do not replace it. It is kept in
+post-processing. A dictation whose paste failed does replace it, so
+`diktat last` can deliver it again. A recording without speech, a cancelled
+dictation, a failed transcription and `diktat transcribe` do not. It is kept in
 `$XDG_RUNTIME_DIR/diktat/last`, readable only by you and held in memory: it
 survives a restart of the daemon, not a logout or reboot. Without
 `XDG_RUNTIME_DIR` it is kept in the daemon's memory only, never on disk.
