@@ -642,7 +642,9 @@ pub fn silence_report(device: &str, source: Option<&SilencedSource>) -> String {
             "the microphone `{device}` delivered only digital silence: it is muted, at \
              zero volume or not the microphone you speak into. Check the default source \
              with `wpctl get-volume @DEFAULT_AUDIO_SOURCE@` or \
-             `pactl get-source-mute @DEFAULT_SOURCE@`, or pick another microphone from \
+             `pactl get-source-mute @DEFAULT_SOURCE@`. To change the sound server's \
+             default source, run `wpctl status` then `wpctl set-default <id>`, or \
+             `pactl set-default-source <name>`; or pick another microphone from \
              `diktat devices` with `audio.input_device`"
         ),
     }
@@ -1405,6 +1407,8 @@ mod tests {
         let text = silence_report("USB Headset", None);
         assert!(text.contains("`USB Headset`") && text.contains("digital silence"));
         assert!(text.contains("diktat devices") && text.contains("audio.input_device"));
+        assert!(text.contains("wpctl set-default <id>"), "{text}");
+        assert!(text.contains("pactl set-default-source <name>"), "{text}");
     }
 
     #[test]
