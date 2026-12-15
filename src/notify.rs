@@ -266,6 +266,15 @@ struct Connected {
     /// Whether the service reads the body as markup, so `<`, `>` and `&` in
     /// it must be escaped.
     markup: bool,
+    /// The unique name of the service's owner when connected.
+    owner: String,
+}
+
+async fn name_owner(proxy: &zbus::Proxy<'_>) -> zbus::Result<String> {
+    let bus = zbus::fdo::DBusProxy::new(proxy.connection()).await?;
+    let name = zbus::names::BusName::try_from(DESTINATION).map_err(zbus::Error::from)?;
+    let owner = bus.get_name_owner(name).await.map_err(zbus::Error::from)?;
+    Ok(owner.to_string())
 }
 
 impl SessionBus {
@@ -297,8 +306,10 @@ impl SessionBus {
                 .call("GetCapabilities", &())
                 .await
                 .map_err(no_service)?;
+            let owner = name_owner(&proxy).await.map_err(no_service)?;
             Ok(Connected {
                 markup: capabilities.iter().any(|c| c == "body-markup"),
+                owner,
                 proxy,
             })
         })
@@ -319,22 +330,16 @@ impl SessionBus {
 
 impl NotificationService for SessionBus {
     fn owner(&mut self) -> Result<String> {
-        let connected = match &self.connection {
-            Some(connected) => connected,
-            None => {
-                let connected = self.connect()?;
-                self.connection.insert(connected)
+        if let Some(connected) = &self.connection {
+            if let Ok(owner) = zbus::block_on(name_owner(&connected.proxy)) {
+                if owner == connected.owner {
+                    return Ok(owner);
+                }
             }
-        };
-        let owner = zbus::block_on(async {
-            let bus = zbus::fdo::DBusProxy::new(connected.proxy.connection()).await?;
-            let name = zbus::names::BusName::try_from(DESTINATION).map_err(zbus::Error::from)?;
-            bus.get_name_owner(name).await.map_err(zbus::Error::from)
-        });
-        owner.map(|owner| owner.to_string()).map_err(|e| {
-            self.connection = None;
-            no_service(e)
-        })
+        }
+        self.connection = None;
+        let connected = self.connect()?;
+        Ok(self.connection.insert(connected).owner.clone())
     }
 
     fn show(&mut self, notification: &Notification) -> Result<u32> {
@@ -444,12 +449,18 @@ mod tests {
         shown: Rc<RefCell<Vec<Notification>>>,
         down: Rc<RefCell<bool>>,
         owner: Rc<RefCell<String>>,
+        /// The daemon exited; the next call starts a new one, as D-Bus
+        /// activation does.
+        gone: Rc<RefCell<bool>>,
     }
 
     impl NotificationService for FakeService {
         fn owner(&mut self) -> Result<String> {
             if *self.down.borrow() {
                 anyhow::bail!("no notification service runs on the session bus");
+            }
+            if self.gone.replace(false) {
+                *self.owner.borrow_mut() = ":1.99".into();
             }
             Ok(self.owner.borrow().clone())
         }
@@ -514,10 +525,12 @@ mod tests {
         n.notify(&muted);
         n.notify(&muted);
         assert_ne!(service.shown.borrow()[1].replaces, 0);
-        // The daemon is restarted: another owner of the name.
-        *service.owner.borrow_mut() = ":1.42".into();
+        // The daemon exits and is started again by the next call.
+        *service.gone.borrow_mut() = true;
         n.notify(&muted);
+        assert_eq!(service.shown.borrow().len(), 3, "the notice is shown");
         assert_eq!(service.shown.borrow()[2].replaces, 0);
+        assert!(!n.failing);
         n.notify(&muted);
         assert_ne!(service.shown.borrow()[3].replaces, 0);
     }
