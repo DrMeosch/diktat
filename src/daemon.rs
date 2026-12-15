@@ -22,7 +22,7 @@ use crate::hotkey::{HotkeyEvent, Shortcut};
 use crate::last::{Kept, LastTranscript, Transcript};
 use crate::live::{self, LiveRecording};
 use crate::llm::HttpLlm;
-use crate::notify::{self, Notice, Notifier};
+use crate::notify::{Notice, Notifier};
 use crate::output::{DesktopSink, StdoutSink};
 use crate::pipeline::{
     CancelFlag, Cancelled, Job, Outcome, Pipeline, PipelineSettings, PostProcessor, SaveAudio,
@@ -1520,6 +1520,7 @@ fn dispatch_hotkey<M: Microphone>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::notify;
     use crate::config::Config;
     use crate::hotkey::Matcher;
     use std::cell::RefCell;
@@ -2977,7 +2978,7 @@ profiles:
         // The desktop shows it too, for a `diktat last` bound to a key.
         let notice = notices.try_recv().unwrap();
         assert_eq!(notice.level, notify::Level::Error);
-        assert!(notice.body.contains("not found"), "{notice:?}");
+        assert!(notice.body.contains("the details are in the log"), "{notice:?}");
         assert!(!notice.body.contains("some words"), "{notice:?}");
     }
 }

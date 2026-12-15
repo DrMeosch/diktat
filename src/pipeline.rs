@@ -14,7 +14,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use crate::audio::{self, MODEL_RATE};
 use crate::config::{OutputConfig, PostProcessSpec, Profile, TextConfig};
 use crate::live::{LiveEnd, LivePlan, LiveRecording, VadParams};
-use crate::notify::{self, Notice, Notifier};
+use crate::notify::{Notice, Notifier};
 use crate::speech::{self, Pause, SpeechAudio};
 use crate::{filter, text};
 
@@ -582,6 +582,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::notify;
     use crate::config::{Activation, FilterConfig, OutputMethod};
     use anyhow::anyhow;
     use std::cell::RefCell;
