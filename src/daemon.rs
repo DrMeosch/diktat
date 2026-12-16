@@ -22,6 +22,7 @@ use crate::hotkey::{HotkeyEvent, Shortcut};
 use crate::last::{Kept, LastTranscript, Transcript};
 use crate::live::{self, LiveRecording};
 use crate::llm::HttpLlm;
+use crate::mute::{Muter, OutputMute, SystemRunner};
 use crate::notify::{Notice, Notifier};
 use crate::output::{DesktopSink, StdoutSink};
 use crate::pipeline::{
@@ -468,24 +469,25 @@ where
 // Feedback sounds
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
 struct Feedback {
     config: FeedbackConfig,
     /// (samples, sample rate) per cue.
-    start: (Vec<f32>, u32),
-    stop: (Vec<f32>, u32),
-    cancel: (Vec<f32>, u32),
+    start: (Arc<[f32]>, u32),
+    stop: (Arc<[f32]>, u32),
+    cancel: (Arc<[f32]>, u32),
 }
 
 impl Feedback {
     fn new(config: &FeedbackConfig) -> Feedback {
-        let load = |custom: &Option<PathBuf>, cue: Cue| -> (Vec<f32>, u32) {
+        let load = |custom: &Option<PathBuf>, cue: Cue| -> (Arc<[f32]>, u32) {
             if let Some(path) = custom {
                 match audio::read_wav(&crate::config::expand_tilde(path)) {
-                    Ok(sound) => return sound,
+                    Ok((samples, rate)) => return (samples.into(), rate),
                     Err(e) => log::warn!("feedback sound: {e:#}; using the built-in tone"),
                 }
             }
-            (audio::cue_tone(cue, 48_000), 48_000)
+            (audio::cue_tone(cue, 48_000).into(), 48_000)
         };
         Feedback {
             start: load(&config.start_sound, Cue::Start),
@@ -496,7 +498,13 @@ impl Feedback {
     }
 
     fn play(&self, cue: Cue) {
+        self.play_then(cue, || {});
+    }
+
+    /// Play `cue`, then call `then`: at once when feedback sounds are off.
+    fn play_then(&self, cue: Cue, then: impl FnOnce() + Send + 'static) {
         if !self.config.enabled {
+            then();
             return;
         }
         let (samples, rate) = match cue {
@@ -514,6 +522,7 @@ impl Feedback {
                 if let Err(e) = audio::play(&samples, rate, volume, device.as_deref()) {
                     log::debug!("feedback sound failed: {e:#}");
                 }
+                then();
             });
     }
 }
@@ -669,6 +678,8 @@ struct Daemon<M> {
     save_audio: Option<SaveAudio>,
     /// Shows the errors and warnings on the desktop.
     notifier: Notifier,
+    /// Mutes the sound output while recording (`audio.mute_output`).
+    mute: Option<OutputMute>,
     /// Why the recording a control request started or stopped failed, for
     /// the answer to that request.
     failure: Option<String>,
@@ -733,6 +744,7 @@ impl<M: Microphone> Daemon<M> {
             desktop: None,
             save_audio: None,
             notifier: Notifier::default(),
+            mute: None,
             failure: None,
             profiles,
             models,
@@ -774,8 +786,16 @@ impl<M: Microphone> Daemon<M> {
                 match self.recorder.start() {
                     Ok(()) => {
                         log::info!("[{name}] recording");
-                        self.feedback.play(Cue::Start);
-                        self.started(profile);
+                        let id = self.started(profile);
+                        // The start tone is heard before the sound output
+                        // goes quiet.
+                        match &self.mute {
+                            Some(mute) => {
+                                let mute = mute.clone();
+                                self.feedback.play_then(Cue::Start, move || mute.mute(id));
+                            }
+                            None => self.feedback.play(Cue::Start),
+                        }
                     }
                     Err(e) => {
                         let error = format!("{e:#}");
@@ -820,7 +840,7 @@ impl<M: Microphone> Daemon<M> {
                         &report,
                     ));
                     self.failure = Some(report);
-                    self.feedback.play(Cue::Cancel);
+                    self.ended(id, Cue::Cancel);
                     self.status_bar.error(Instant::now());
                     if let Some(save) = &self.save_audio {
                         match save.save(id, &p.name, &samples) {
@@ -832,7 +852,7 @@ impl<M: Microphone> Daemon<M> {
                     let _ = self.jobs.send(WorkerMessage::Discarded { recording: id });
                     return;
                 }
-                self.feedback.play(Cue::Stop);
+                self.ended(id, Cue::Stop);
                 log::info!(
                     "[{}] recorded {:.1}s, transcribing with {}",
                     p.name,
@@ -866,7 +886,7 @@ impl<M: Microphone> Daemon<M> {
                     }
                 }
                 log::info!("[{}] recording cancelled", self.profiles[profile].name);
-                self.feedback.play(Cue::Cancel);
+                self.ended(self.next_job, Cue::Cancel);
             }
             Action::CancelJobs => {
                 if !self.pending.is_empty() {
@@ -879,8 +899,8 @@ impl<M: Microphone> Daemon<M> {
     }
 
     /// A recording started: the worker loads its model now, and decodes
-    /// the recording while it goes on if it can.
-    fn started(&mut self, profile: usize) {
+    /// the recording while it goes on if it can. Returns its id.
+    fn started(&mut self, profile: usize) -> u64 {
         self.next_job += 1;
         let recording = CurrentRecording {
             id: self.next_job,
@@ -898,6 +918,19 @@ impl<M: Microphone> Daemon<M> {
             self.worker_gone();
         }
         self.recording = Some(recording);
+        self.next_job
+    }
+
+    /// Recording `id` ended: restore the sound output, then play `cue`, so
+    /// that it is heard.
+    fn ended(&self, id: u64, cue: Cue) {
+        match &self.mute {
+            Some(mute) => {
+                let feedback = self.feedback.clone();
+                mute.restore(id, move || feedback.play(cue));
+            }
+            None => self.feedback.play(cue),
+        }
     }
 
     /// Another profile took the recording over. If it transcribes
@@ -1218,6 +1251,19 @@ pub fn run(resolved: Resolved, options: RunOptions) -> Result<()> {
         log::warn!("desktop notifications are off: {e:#}");
         Notifier::default()
     });
+    // Restores first what a daemon killed while recording left muted.
+    let muter = Muter::new(
+        SystemRunner::default(),
+        Some(resolved.mute_marker.clone()),
+        notifier.clone(),
+    );
+    let mute = if cfg.audio.mute_output {
+        Some(OutputMute::start(muter)?)
+    } else {
+        let mut muter = muter;
+        muter.recover();
+        None
+    };
 
     engine::init_native_logging();
     log::info!(
@@ -1401,6 +1447,7 @@ pub fn run(resolved: Resolved, options: RunOptions) -> Result<()> {
     daemon.shortcuts = shortcut_state;
     daemon.save_audio = options.save_audio.clone();
     daemon.notifier = notifier.clone();
+    daemon.mute = mute;
     if let Some(desktop) = desktop {
         let (delivery_tx, delivery_rx) = mpsc::channel::<Delivery>();
         let notifier = notifier.clone();
@@ -1445,8 +1492,18 @@ pub fn run(resolved: Resolved, options: RunOptions) -> Result<()> {
         daemon.pump();
     };
     daemon.recorder.discard();
+    if let Some(mute) = &daemon.mute {
+        mute.restore(daemon.next_job, || {});
+        if !mute.settle(SHUTDOWN_RESTORE_WAIT) {
+            log::warn!("the sound output was not restored in time; the next start restores it");
+        }
+    }
     result
 }
+
+/// How long the daemon waits at shutdown for the sound output to be
+/// restored.
+const SHUTDOWN_RESTORE_WAIT: Duration = Duration::from_secs(5);
 
 /// Register the shortcuts with the X server and forward their events to
 /// `tx`. Returns the state `diktat status` reports.
@@ -1522,6 +1579,7 @@ mod tests {
     use super::*;
     use crate::config::Config;
     use crate::hotkey::Matcher;
+    use crate::mute::fake::FakeRunner;
     use crate::notify;
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -2983,5 +3041,88 @@ profiles:
             "{notice:?}"
         );
         assert!(!notice.body.contains("some words"), "{notice:?}");
+    }
+
+    /// Mute the sound output of a fake sound server while recording.
+    fn mute_output(t: &mut Rig) -> FakeRunner {
+        let runner = FakeRunner::default();
+        let muter = Muter::new(runner.clone(), None, Notifier::default());
+        t.daemon.mute = Some(OutputMute::start(muter).unwrap());
+        runner
+    }
+
+    /// Whether the sound output is muted, once the mute thread caught up.
+    fn output_muted(t: &Rig, runner: &FakeRunner) -> bool {
+        let mute = t.daemon.mute.as_ref().unwrap();
+        assert!(mute.settle(Duration::from_secs(5)));
+        runner.server().muted
+    }
+
+    #[test]
+    fn every_end_of_a_recording_restores_the_sound_output() {
+        let mut t = rig(CONFIG);
+        let runner = mute_output(&mut t);
+        type End = fn(&mut Rig);
+        let ends: [(&str, End); 4] = [
+            ("stop", |t| {
+                ask(&mut t.daemon, Request::Stop);
+                assert_eq!(queued_jobs(t).len(), 1);
+            }),
+            ("cancel", |t| {
+                ask(&mut t.daemon, Request::Cancel);
+            }),
+            ("digital silence", |t| {
+                t.mic.0.borrow_mut().recorded = Some(vec![0.0; MODEL_RATE as usize * 2]);
+                ask(&mut t.daemon, Request::Stop);
+                t.mic.0.borrow_mut().recorded = None;
+                assert!(queued_jobs(t).is_empty());
+            }),
+            ("toggle", |t| {
+                ask(&mut t.daemon, toggle("alpha"));
+            }),
+        ];
+        for (end, stop) in ends {
+            ask(&mut t.daemon, start("alpha"));
+            assert!(output_muted(&t, &runner), "{end}");
+            stop(&mut t);
+            assert!(!output_muted(&t, &runner), "{end}");
+            assert_eq!(recording(&t), None, "{end}");
+        }
+        assert_eq!(runner.server().switches().len(), 8);
+
+        // A recording that cannot start mutes nothing.
+        runner.server().calls.clear();
+        t.mic.0.borrow_mut().fail_start = true;
+        ask(&mut t.daemon, start("alpha"));
+        assert!(!output_muted(&t, &runner));
+        assert!(runner.server().calls.is_empty());
+    }
+
+    #[test]
+    fn a_recording_taken_over_by_another_profile_stays_muted_until_it_ends() {
+        let mut t = rig(r#"
+audio:
+  extra_recording_ms: 0
+  feedback:
+    enabled: false
+defaults:
+  activation: push_to_talk
+profiles:
+  english: {shortcut: right_ctrl, model: /models/en.gguf}
+  other: {shortcut: right_ctrl+right_alt, model: /models/de.gguf}
+"#);
+        const RIGHT_CTRL: u16 = 97;
+        const RIGHT_ALT: u16 = 100;
+        let runner = mute_output(&mut t);
+        let mut matcher = Matcher::new(shortcut_bindings(&t.resolved).1);
+        keys(&mut t, &mut matcher, &[(RIGHT_CTRL, 1)]);
+        assert!(output_muted(&t, &runner));
+        keys(&mut t, &mut matcher, &[(RIGHT_ALT, 1)]);
+        assert_eq!(recording(&t).as_deref(), Some("other"));
+        assert!(output_muted(&t, &runner));
+        assert_eq!(runner.server().switches(), ["wpctl set-mute 44 1"]);
+        ask(&mut t.daemon, Request::Stop);
+        assert!(!output_muted(&t, &runner));
+        assert_eq!(next_job(&t).profile.name, "other");
     }
 }

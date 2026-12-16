@@ -11,8 +11,9 @@
 # the status file and signal for status bars, the last transcript delivered
 # again after a restart of the daemon (`diktat last`), the warnings for a
 # microphone that delivers only digital silence or whose source is muted, the
-# answer of `diktat start` when the recording cannot start, a daemon without
-# a desktop notification service, and the shutdown.
+# answer of `diktat start` when the recording cannot start, the speaker muted
+# with pactl while recording (`audio.mute_output`), a daemon without a
+# desktop notification service, and the shutdown.
 #
 # What is simulated: the microphone is a PulseAudio null sink whose monitor is
 # the default recording device, and tests/fixtures/jfk.wav is played into it
@@ -116,6 +117,15 @@ contains_phrase() { normalize | grep -F "${1:-$phrase}" >/dev/null; }
 # Field of `diktat status --json`.
 status_field() {
     "$bin" status --json | python3 -c 'import json, sys; print(json.load(sys.stdin)[sys.argv[1]])' "$1"
+}
+
+# Wait up to 10 s for the command "$@" to succeed.
+await() {
+    local deadline=$((SECONDS + 10))
+    until "$@" >/dev/null 2>&1; do
+        [ "$SECONDS" -lt "$deadline" ] || return 1
+        sleep 0.2
+    done
 }
 
 # Wait until no recording is queued or being transcribed.
@@ -234,6 +244,8 @@ profiles:
 status:
   icons: {recording: REC, transcribing: BUSY, error: ERR, idle: IDLE}
   signal_process: diktat-e2e-bar
+audio:
+  mute_output: true
 EOF
 run cat "$XDG_CONFIG_HOME/diktat/config.yml"
 # Digital silence, as a muted microphone delivers it.
@@ -455,12 +467,30 @@ else
 fi
 
 step "cancel"
+speaker_mute() { LC_ALL=C pactl get-sink-mute diktat_speaker; }
+speaker_muted() { [ "$(speaker_mute)" = "Mute: $1" ]; }
+run speaker_mute
 run "$bin" start signal
 paplay --device=diktat_mic "$wav" &
 player=$!
 sleep 2
+if speaker_muted yes; then
+    pass "the speaker is muted while recording"
+else
+    fail "the speaker is not muted while recording: $(speaker_mute)"
+fi
 run "$bin" cancel
 [ "$(bar_text)" = IDLE ] || fail "the status file holds '$(bar_text)' after the cancel"
+if await speaker_muted no; then
+    pass "the speaker is unmuted after the cancel"
+else
+    fail "the speaker is still muted after the cancel"
+fi
+if grep -F "muted the sound output \`diktat_speaker\` (pactl) while recording" "$daemon_log" >/dev/null; then
+    pass "the daemon muted the speaker with pactl"
+else
+    fail "the daemon did not mute the speaker with pactl"
+fi
 wait "$player"
 wait_idle
 if [ "$(status_field state)" = idle ] && [ "$(typed_lines)" -eq 2 ]; then
