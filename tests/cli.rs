@@ -634,23 +634,15 @@ fn check_names_the_microphone_dictation_records_from() {
     assert!(
         text.contains(
             "microphone: Default Audio Device (the system default, instead of audio.input_device)"
-        ) || text.contains("warning: microphone: no audio input device matches"),
+        ),
         "{text}"
     );
     assert!(
         text.contains(
-            "warning: microphone: no audio input device matches `diktat-no-such-microphone`"
+            "warning: microphone: no audio input device matches `diktat-no-such-microphone` (audio.input_device, see `diktat devices`), so the default microphone `Default Audio Device` is used until one does"
         ),
         "{text}"
     );
-    if text.contains("(the system default, instead of audio.input_device)") {
-        assert!(
-            text.contains(
-                "so the default microphone `Default Audio Device` is used until one does"
-            ),
-            "{text}"
-        );
-    }
 }
 
 #[test]
