@@ -340,6 +340,16 @@ fn status(cli: &Cli, json: bool) -> Result<ExitCode> {
             other => other,
         }
     );
+    match &status.microphone {
+        None => println!("microphone: no recording yet"),
+        Some(m) => match &m.fallback_for {
+            None => println!("microphone: {}", m.name),
+            Some(wanted) => println!(
+                "microphone: {} (the default: no audio input device matches `{wanted}`)",
+                m.name
+            ),
+        },
+    }
     println!("profiles:");
     for p in &status.profiles {
         println!(
@@ -588,22 +598,31 @@ const MICROPHONE_PROBE: Duration = Duration::from_millis(500);
 const MICROPHONE_PROBE_WAIT: Duration = Duration::from_secs(3);
 
 /// Name the microphone dictation records from (`audio.input_device`, or the
-/// system default), and warn when it would record only silence: its source
-/// is muted or at zero volume, or a short recording is digital silence.
+/// system default), and warn when the configured one is not there, so that
+/// the default is used, or when it would record only silence: its source is
+/// muted or at zero volume, or a short recording is digital silence.
 fn check_microphone(input: Option<&str>, warnings: &mut Vec<String>) {
-    let (name, silenced) = match audio::input_device(input) {
+    let (found, silenced) = match audio::input_device(input) {
         Ok(found) => found,
         Err(e) => {
             warnings.push(format!("microphone: {e:#}"));
             return;
         }
     };
-    match input
-        .map(str::trim)
-        .filter(|i| !i.is_empty() && *i != "default")
-    {
-        Some(input) => println!("microphone: {name} (audio.input_device: {input})"),
-        None => println!("microphone: {name} (the system default)"),
+    let name = &found.name;
+    match (&found.fallback_for, input.map(str::trim)) {
+        (Some(_), _) => {
+            println!("microphone: {name} (the system default, instead of audio.input_device)");
+            warnings.extend(
+                found
+                    .fallback_note()
+                    .map(|note| format!("microphone: {note}")),
+            );
+        }
+        (None, Some(input)) if !input.is_empty() && input != "default" => {
+            println!("microphone: {name} (audio.input_device: {input})")
+        }
+        (None, _) => println!("microphone: {name} (the system default)"),
     }
     if let Some(source) = silenced {
         warnings.push(format!("microphone `{name}`: {source}"));
@@ -871,12 +890,27 @@ fn transcribe(cli: &Cli, args: &TranscribeArgs) -> Result<()> {
 
 fn record(cli: &Cli, file: &Path, secs: u64) -> Result<()> {
     init_logging(1);
-    // The configured microphone is used when a config exists; otherwise the default.
-    let device = load_config(cli)
-        .ok()
-        .and_then(|r| r.config.audio.input_device.clone());
+    // The configured microphone is used when a config exists; otherwise the
+    // default. The models are not needed for that, so they are not looked up.
+    let device = if config_path(cli).exists() {
+        match read_config(cli) {
+            Ok(resolved) => resolved.config.audio.input_device.clone(),
+            Err(e) => {
+                println!(
+                    "warning: the configuration cannot be read, so the default microphone \
+                     records: {e:#}"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
     let mut recorder = Recorder::new(device);
-    recorder.start()?;
+    let input = recorder.start()?;
+    if let Some(note) = input.fallback_note() {
+        println!("warning: {note}");
+    }
     eprintln!("recording {secs}s ... speak now");
     std::thread::sleep(Duration::from_secs(secs));
     let samples = recorder.stop();

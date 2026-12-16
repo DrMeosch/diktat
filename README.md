@@ -76,8 +76,8 @@ and device in the model load log.
    `diktat check` validates the file and reports missing models and tools,
    models that cannot use a profile's custom words, the machines profiles send
    transcripts to, an API key other users can read, and the microphone it
-   records from, with a warning when that records nothing (see
-   [Troubleshooting](#troubleshooting)).
+   records from, with a warning when that records nothing or when the
+   configured one is not plugged in (see [Troubleshooting](#troubleshooting)).
    [`config.example.yml`](config.example.yml) documents every option with its
    default.
 
@@ -162,6 +162,18 @@ transcribed, a low tone means cancelled or failed; a failure also shows a
 types nothing. While one recording is transcribed you can already start the
 next; results are delivered in order.
 
+diktat records from the system default microphone (on PipeWire and
+PulseAudio the sound server's default source), or from the one
+`audio.input_device` names: part of a name that `diktat devices` lists. It
+looks that microphone up at every recording start, so one plugged in while
+diktat runs is used at the next recording. When the configured microphone is
+not plugged in, diktat records from the default one instead: it logs a
+warning and shows one [desktop notification](#desktop-notifications), `diktat
+start` and `diktat status` say so, and `diktat check` warns about it. A
+configured microphone that is there but cannot be opened (another program
+holds it, or permission is denied) is an error, not a reason to record from
+another one.
+
 With `audio.mute_output: true` the sound output is muted while you record, so
 that music or a video does not end up in the dictation: the start tone plays,
 then the default output is muted, and it is unmuted before the stop or cancel
@@ -234,11 +246,12 @@ with the cause and the fix the log gives: a microphone that is muted, at zero
 volume, missing or records only silence, a model that is missing or fails to
 load or download, a transcription or delivery that failed, and a shortcut
 that another program registered first. Warnings say what diktat did instead:
-post-processing that failed (the raw transcript was typed) and a text filter
-that failed (the text was typed unfiltered). Notifications never contain the
-dictated text; a failed delivery, post-processing or filter says that the
-details are in the log. The same message again replaces the one on screen instead
-of adding another.
+post-processing that failed (the raw transcript was typed), a text filter
+that failed (the text was typed unfiltered) and a configured microphone that
+is not plugged in (the default one recorded; shown once until it is back).
+Notifications never contain the dictated text; a failed delivery,
+post-processing or filter says that the details are in the log. The same
+message again replaces the one on screen instead of adding another.
 
 diktat sends them to the desktop's notification service on the session bus
 (`org.freedesktop.Notifications`), which desktop environments run and which
@@ -498,6 +511,8 @@ user running the daemon can use its socket.
 | "the default source ... is muted" or "... is 0" | The sound server's default source is muted or at zero volume, which can happen without you noticing (a microphone mute key, a saved mixer state, a new audio route). `wpctl get-volume @DEFAULT_AUDIO_SOURCE@` or `pactl get-source-mute @DEFAULT_SOURCE@` shows it; `wpctl set-mute @DEFAULT_AUDIO_SOURCE@ 0` or `pactl set-source-mute @DEFAULT_SOURCE@ 0` unmutes it. diktat checks this at every recording start and never changes it itself. |
 | "the microphone ... delivered only digital silence" | The microphone recorded exact zeros: muted (see above, or a mute switch elsewhere) or not the one you speak into. On PipeWire or PulseAudio change the default source with `wpctl status` then `wpctl set-default <id>`, or `pactl set-default-source <name>`. `diktat devices` lists the ALSA microphones; pick one with `audio.input_device`. `diktat check` makes a short test recording. |
 | The sound output is not muted while recording, or stays muted | With `audio.mute_output: true`, `diktat check` names the tool and output it mutes, or says why none can: install `wpctl` (WirePlumber) or `pactl`. A daemon killed while recording leaves the output muted until its next start (the systemd unit restarts it); `wpctl set-mute @DEFAULT_AUDIO_SINK@ 0` or `pactl set-sink-mute @DEFAULT_SINK@ 0` unmutes it at once. |
+| "no audio input device matches ..." | The microphone `audio.input_device` names is not plugged in, or the name matches none of the microphones `diktat devices` lists (any part of a name works, ignoring case). diktat records from the default microphone meanwhile and uses the configured one again at the first recording after it is back. `diktat check` says which one it would use now. |
+| "the microphone ... cannot be opened" | The configured microphone is there, but busy or not allowed: on PipeWire or PulseAudio the sound server holds the sound card, so pick its source as the default (`wpctl set-default <id>`, `pactl set-default-source <name>`) and leave `audio.input_device` unset; otherwise check that no other program records from it and that your user may use it (the `audio` group). |
 | "no speech detected" | The microphone records sound, but voice activity detection found no speech in it: `diktat record t.wav` and listen; pick `audio.input_device`; lower `vad.threshold` |
 | Old clipboard content is pasted | Raise `output.paste_delay_after_ms` |
 | Text appears twice or keys stick | Set `output.clear_modifiers: false`, or use `output.method: direct` |
@@ -513,8 +528,9 @@ words, filler-word removal (per language, also of held sounds such as
 timeout, paste methods, clipboard handling, auto-submit, trailing space,
 external script, a hook that rewrites the text before it is pasted (the
 [text filter](#text-filter)), LLM post-processing, pasting or copying the
-last transcript again, muting the sound output while recording, SIGUSR2 and
-command-line control, transcribing a WAV file and listing devices from the
+last transcript again, muting the sound output while recording, falling back
+to the default microphone when the configured one is not plugged in, SIGUSR2
+and command-line control, transcribing a WAV file and listing devices from the
 command line.
 
 Added: profiles (a model, language, post-processing prompt and output method
@@ -541,8 +557,7 @@ Not included:
 - Keeping the microphone open between recordings (diktat opens it at every
   start; `vad.padding_ms` keeps audio before the speech, like Handy's VAD
   pre-roll).
-- Falling back to the default microphone when the configured one is missing,
-  and recording one input channel (diktat averages them).
+- Recording one input channel (diktat averages them).
 - Running the engine in a separate process, so a native crash costs one
   dictation and a GPU error falls back to the CPU (diktat runs it in-process;
   a crash stops the daemon until the systemd unit restarts it).
@@ -590,7 +605,11 @@ network access; everything it writes stays in a temporary directory.
 microphone on PipeWire, in a private PipeWire session: through the ALSA
 default device of pipewire-alsa and of the ALSA PulseAudio plugin it records
 the test recording, refuses a muted source or one at volume 0, warns about a
-source that delivers digital silence, and dictates through the daemon. A
+source that delivers digital silence, and dictates through the daemon. With
+`audio.input_device` naming a microphone that is not plugged in it checks
+that `check`, `record`, `start` and `status` say so, that the dictation
+still arrives through the default microphone with one notification, and
+that the microphone is used once an ALSA device of that name appears. A
 small notification service on the private session bus checks that these
 errors reach the desktop, replace each other when they repeat and never
 carry the dictated text. With `audio.mute_output` it checks that the default

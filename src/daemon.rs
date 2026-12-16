@@ -14,7 +14,7 @@ use crate::audio::{self, Cue, Microphone, Recorder, MODEL_RATE};
 use crate::catalog::{self, DownloadSource, ModelRef, ResolvedModel};
 use crate::config::{self, FeedbackConfig, OutputConfig, OutputMethod, Profile, Resolved};
 use crate::control::{
-    self, ControlMessage, LastDelivery, ProfileStatus, Request, Response, Status,
+    self, ControlMessage, LastDelivery, MicrophoneStatus, ProfileStatus, Request, Response, Status,
 };
 use crate::coordinator::{Action, Coordinator, Input, ProfileRule};
 use crate::engine::{self, Engine, EngineOptions};
@@ -683,6 +683,12 @@ struct Daemon<M> {
     /// Why the recording a control request started or stopped failed, for
     /// the answer to that request.
     failure: Option<String>,
+    /// The microphone of the latest recording.
+    microphone: Option<audio::Input>,
+    /// Whether the fallback to the default microphone was told (logged as a
+    /// warning and shown on the desktop) since the configured one was last
+    /// there, so that it is told once and not at every recording.
+    fallback_told: bool,
 }
 
 impl<M: Microphone> Daemon<M> {
@@ -746,6 +752,8 @@ impl<M: Microphone> Daemon<M> {
             notifier: Notifier::default(),
             mute: None,
             failure: None,
+            microphone: None,
+            fallback_told: false,
             profiles,
             models,
             default_profile,
@@ -784,8 +792,16 @@ impl<M: Microphone> Daemon<M> {
             Action::StartRecording { profile } => {
                 let name = self.profiles[profile].name.clone();
                 match self.recorder.start() {
-                    Ok(()) => {
-                        log::info!("[{name}] recording");
+                    Ok(input) => {
+                        self.note_input(&input);
+                        match &input.fallback_for {
+                            Some(_) => log::info!(
+                                "[{name}] recording from the default microphone `{}`",
+                                input.name
+                            ),
+                            None => log::info!("[{name}] recording"),
+                        }
+                        self.microphone = Some(input);
                         let id = self.started(profile);
                         // The start tone is heard before the sound output
                         // goes quiet.
@@ -895,6 +911,26 @@ impl<M: Microphone> Daemon<M> {
                     self.engine_cancel.cancel();
                 }
             }
+        }
+    }
+
+    /// The lookup of `audio.input_device` found `input`: tell when it falls
+    /// back to the default microphone, once until the configured one is
+    /// there again.
+    fn note_input(&mut self, input: &audio::Input) {
+        match input.fallback_note() {
+            Some(note) if !self.fallback_told => {
+                log::warn!("{note}");
+                self.notifier
+                    .notify(Notice::warning("Microphone not found", note));
+                self.fallback_told = true;
+            }
+            Some(_) => {}
+            None if self.fallback_told => {
+                log::info!("the configured microphone `{}` is there again", input.name);
+                self.fallback_told = false;
+            }
+            None => {}
         }
     }
 
@@ -1099,6 +1135,10 @@ impl<M: Microphone> Daemon<M> {
                 Kept::Off => "off",
             }
             .to_string(),
+            microphone: self.microphone.as_ref().map(|m| MicrophoneStatus {
+                name: m.name.clone(),
+                fallback_for: m.fallback_for.clone(),
+            }),
         }
     }
 
@@ -1201,7 +1241,13 @@ impl<M: Microphone> Daemon<M> {
 
     fn state_response(&self) -> Response {
         match self.coordinator.recording() {
-            Some(i) => Response::ok(format!("recording ({})", self.profiles[i].name)),
+            Some(i) => {
+                let profile = &self.profiles[i].name;
+                match self.microphone.as_ref().and_then(|m| m.fallback_note()) {
+                    Some(note) => Response::ok(format!("recording ({profile}); {note}")),
+                    None => Response::ok(format!("recording ({profile})")),
+                }
+            }
             None if !self.pending.is_empty() => Response::ok("transcribing"),
             None => Response::ok("idle"),
         }
@@ -1422,19 +1468,6 @@ pub fn run(resolved: Resolved, options: RunOptions) -> Result<()> {
     let shortcut_state = register_shortcuts(shortcuts, &tx, &notifier);
     drop(tx);
 
-    // A muted microphone is refused at every recording start; say it now too.
-    match audio::input_device(cfg.audio.input_device.as_deref()) {
-        Ok((name, Some(source))) => {
-            let why = format!("microphone `{name}`: {source}; until then dictation cannot record");
-            log::warn!("{why}");
-            notifier.notify(Notice::warning("Microphone off", why));
-        }
-        Ok((name, None)) => log::debug!("microphone: {name}"),
-        Err(e) => {
-            log::warn!("{e:#}");
-            notifier.notify(Notice::warning("No microphone", format!("{e:#}")));
-        }
-    }
     let mut daemon = Daemon::new(
         &resolved,
         models,
@@ -1448,6 +1481,28 @@ pub fn run(resolved: Resolved, options: RunOptions) -> Result<()> {
     daemon.save_audio = options.save_audio.clone();
     daemon.notifier = notifier.clone();
     daemon.mute = mute;
+    // A muted microphone is refused at every recording start, and a missing
+    // one replaced by the default; say it now too.
+    match audio::input_device(cfg.audio.input_device.as_deref()) {
+        Ok((input, silenced)) => {
+            daemon.note_input(&input);
+            match silenced {
+                Some(source) => {
+                    let why = format!(
+                        "microphone `{}`: {source}; until then dictation cannot record",
+                        input.name
+                    );
+                    log::warn!("{why}");
+                    notifier.notify(Notice::warning("Microphone off", why));
+                }
+                None => log::debug!("microphone: {}", input.name),
+            }
+        }
+        Err(e) => {
+            log::warn!("{e:#}");
+            notifier.notify(Notice::warning("No microphone", format!("{e:#}")));
+        }
+    }
     if let Some(desktop) = desktop {
         let (delivery_tx, delivery_rx) = mpsc::channel::<Delivery>();
         let notifier = notifier.clone();
@@ -1594,19 +1649,31 @@ mod tests {
         taken: usize,
         /// What `stop` returns instead of a recording with sound in it.
         recorded: Option<Vec<f32>>,
+        /// The `audio.input_device` setting whose microphone is not there,
+        /// so that the default one records.
+        fallback_for: Option<String>,
     }
 
     #[derive(Clone, Default)]
     struct FakeMic(Rc<RefCell<MicState>>);
 
     impl Microphone for FakeMic {
-        fn start(&mut self) -> Result<()> {
+        fn start(&mut self) -> Result<audio::Input> {
             let mut state = self.0.borrow_mut();
             if state.fail_start {
                 bail!("no microphone");
             }
             state.recording = true;
-            Ok(())
+            Ok(match &state.fallback_for {
+                Some(wanted) => audio::Input {
+                    name: "Default Audio Device".into(),
+                    fallback_for: Some(wanted.clone()),
+                },
+                None => audio::Input {
+                    name: "USB Headset".into(),
+                    fallback_for: None,
+                },
+            })
         }
 
         fn take_new(&mut self) -> Vec<f32> {
@@ -1850,6 +1917,79 @@ profiles:
         // A toggle that stops answers as before.
         let r = ask(&mut t.daemon, toggle("alpha"));
         assert!(r.ok, "{r:?}");
+    }
+
+    #[test]
+    fn a_missing_microphone_is_replaced_by_the_default_and_told_once() {
+        let mut t = rig(CONFIG);
+        assert_eq!(t.daemon.status().microphone, None, "no recording yet");
+        t.mic.0.borrow_mut().fallback_for = Some("usb".into());
+        // Recordings by both profiles, through a request and a shortcut.
+        let r = ask(&mut t.daemon, start("alpha"));
+        assert!(r.ok, "{r:?}");
+        assert!(
+            r.message
+                .starts_with("recording (alpha); no audio input device matches `usb`"),
+            "{r:?}"
+        );
+        assert!(r.message.contains("`Default Audio Device`"), "{r:?}");
+        let microphone = t.daemon.status().microphone.expect("a microphone");
+        assert_eq!(microphone.name, "Default Audio Device");
+        assert_eq!(microphone.fallback_for.as_deref(), Some("usb"));
+        ask(&mut t.daemon, Request::Stop);
+        assert_eq!(
+            next_job(&t).profile.name,
+            "alpha",
+            "the recording is transcribed"
+        );
+        t.daemon.input(Input::Toggle { profile: 1 });
+        t.daemon.input(Input::Toggle { profile: 1 });
+        assert_eq!(next_job(&t).profile.name, "beta");
+
+        // One warning on the desktop for all of them, never an error.
+        let shown = notices(&t);
+        assert_eq!(shown.len(), 1, "{shown:?}");
+        assert_eq!(shown[0].level, notify::Level::Warning);
+        assert_eq!(shown[0].summary, "Microphone not found");
+        assert!(shown[0].body.contains("`usb`"), "{:?}", shown[0]);
+        assert!(
+            shown[0].body.contains("`Default Audio Device`"),
+            "{:?}",
+            shown[0]
+        );
+        assert_eq!(t.daemon.failed, 0);
+
+        // Plugged back in: the next recording uses it, and says nothing.
+        t.mic.0.borrow_mut().fallback_for = None;
+        let r = ask(&mut t.daemon, start("alpha"));
+        assert_eq!(r, Response::ok("recording (alpha)"));
+        let microphone = t.daemon.status().microphone.expect("a microphone");
+        assert_eq!(microphone.name, "USB Headset");
+        assert_eq!(microphone.fallback_for, None);
+        ask(&mut t.daemon, Request::Stop);
+        assert!(notices(&t).is_empty());
+
+        // Unplugged again: told again.
+        t.mic.0.borrow_mut().fallback_for = Some("usb".into());
+        ask(&mut t.daemon, start("alpha"));
+        let shown = notices(&t);
+        assert_eq!(shown.len(), 1, "{shown:?}");
+        assert_eq!(shown[0].summary, "Microphone not found");
+    }
+
+    #[test]
+    fn a_fallback_told_at_the_daemon_start_is_not_told_again_at_the_first_recording() {
+        let mut t = rig(CONFIG);
+        let missing = audio::Input {
+            name: "Default Audio Device".into(),
+            fallback_for: Some("usb".into()),
+        };
+        t.daemon.note_input(&missing);
+        assert_eq!(notices(&t).len(), 1);
+        t.mic.0.borrow_mut().fallback_for = Some("usb".into());
+        let r = ask(&mut t.daemon, start("beta"));
+        assert!(r.message.contains("no audio input device matches"), "{r:?}");
+        assert!(notices(&t).is_empty());
     }
 
     #[test]

@@ -112,6 +112,19 @@ pub struct Status {
     /// `off` (never the text).
     #[serde(default)]
     pub last_transcript: String,
+    /// The microphone of the latest recording; `None` before the first.
+    #[serde(default)]
+    pub microphone: Option<MicrophoneStatus>,
+}
+
+/// The microphone a recording started with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct MicrophoneStatus {
+    pub name: String,
+    /// The `audio.input_device` setting when no microphone it names was
+    /// there, so that the default one recorded instead.
+    #[serde(default)]
+    pub fallback_for: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -328,6 +341,10 @@ mod tests {
             completed: 5,
             failed: 1,
             last_transcript: "kept".into(),
+            microphone: Some(MicrophoneStatus {
+                name: "Default Audio Device".into(),
+                fallback_for: Some("USB Headset".into()),
+            }),
         };
         let full = Response {
             ok: true,
