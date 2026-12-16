@@ -5,7 +5,7 @@
 # For GPU build commands and prerequisites, see README.md, "GPU builds".
 
 pkgname=diktat
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
 pkgdesc="Console-only push-to-talk dictation: one global shortcut per speech-to-text model profile"
 arch=('x86_64' 'aarch64')
