@@ -283,7 +283,8 @@ impl Tool {
                 let args = ["get-volume", sink.id.as_str()];
                 let output = runner.run(program, &args)?;
                 // A missing node is reported with success.
-                if output.says("not found") {
+                // Not wpctl's other warnings, e.g. "Portal not found on session bus".
+                if output.says("' not found") {
                     return Ok(State::Gone);
                 }
                 if !output.success {
@@ -351,7 +352,7 @@ impl Tool {
         }
         let args = ["inspect", sink.id.as_str()];
         let output = runner.run(self.program(), &args)?;
-        if output.says("not found") {
+        if output.says("' not found") {
             return Ok(false);
         }
         if !output.success {
@@ -785,10 +786,18 @@ pub(crate) mod fake {
                         })
                     }
                 }
-                (Tool::Wpctl, ["get-volume", node]) if *node == id => ok(if s.muted {
-                    "Volume: 0.40 [MUTED]\n"
-                } else {
-                    "Volume: 0.40\n"
+                // wpctl warns on stderr when it has no realtime privileges.
+                (Tool::Wpctl, ["get-volume", node]) if *node == id => Ok(Output {
+                    success: true,
+                    stdout: if s.muted {
+                        "Volume: 0.40 [MUTED]\n"
+                    } else {
+                        "Volume: 0.40\n"
+                    }
+                    .into(),
+                    stderr: "W mod.rt: Realtime scheduling disabled: Portal not found on \
+                             session bus\n"
+                        .into(),
                 }),
                 (Tool::Wpctl, ["get-volume", node]) => ok(format!("Node '{node}' not found\n")),
                 (Tool::Wpctl, ["set-mute", node, value]) if *node == id => {
