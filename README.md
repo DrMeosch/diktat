@@ -208,6 +208,8 @@ diktat stop
 diktat cancel
 diktat status [--json]
 diktat last [--print | --copy]  # deliver the last transcript again
+diktat history [--json]    # list the transcripts kept, newest first
+diktat last 2              # deliver the one before the last again
 pkill -USR2 -x diktat      # toggle the default profile, like Handy
 ```
 
@@ -286,15 +288,28 @@ as a dictation. With `stdout` the text is printed by `diktat last` itself;
 `--print` prints it and `--copy` copies it to the clipboard instead. A daemon
 started with `--dry-run` prints it too.
 
-The last transcript is the text as it was delivered, after clean-up,
+A small history keeps the transcripts before the last one, for a dictation
+that got lost a few dictations ago. `diktat history` lists them newest first,
+numbered, with the time, the profile and the start of the text (`--json`
+gives the whole texts, with the time in UTC). `diktat last N` delivers
+transcript N of that list again, as `diktat last` delivers the last one (which
+is number 1), with `--print` and `--copy` as well. `diktat history clear`
+forgets them all, the last one too. By default the 20 transcripts before the
+last one are kept for up to 24 hours; `output.history` changes both
+(`keep: 0` keeps only the last one, `max_age_hours: null` drops the age
+limit). The last transcript stays until the next one replaces it, however old
+it is. `diktat check` shows what is kept and where.
+
+The transcripts are the text as it was delivered, after clean-up,
 post-processing and the [text filter](#text-filter), which `diktat last` does
-not run again. A dictation whose paste failed does replace it, so
-`diktat last` can deliver it again. A recording without speech, a cancelled
-dictation, a failed transcription and `diktat transcribe` do not. It is kept in
-`$XDG_RUNTIME_DIR/diktat/last`, readable only by you and held in memory: it
-survives a restart of the daemon, not a logout or reboot. Without
-`XDG_RUNTIME_DIR` it is kept in the daemon's memory only, never on disk.
-`output.keep_last: false` keeps nothing.
+not run again. A dictation whose paste failed is kept too, so `diktat last`
+can deliver it again. A recording without speech, a cancelled dictation, a
+failed transcription and `diktat transcribe` are not, and the audio never is.
+They are kept in `$XDG_RUNTIME_DIR/diktat/history`, readable only by you and
+held in memory: they survive a restart of the daemon, not a logout or reboot.
+Without `XDG_RUNTIME_DIR` they are kept in the daemon's memory only, never on
+disk. `output.keep_last: false` keeps nothing, and removes what was kept
+before.
 
 X11 is the supported display server. Shortcuts and `xdotool` need an X11
 session (under XWayland, shortcuts only fire while an X11 window has focus).
@@ -487,7 +502,8 @@ catalog is rejected.
 | --- | --- |
 | `diktat run [--debug] [--dry-run] [--save-audio DIR]` | The daemon |
 | `diktat toggle / start / stop / cancel / status` | Control a running daemon |
-| `diktat last [--print \| --copy]` | Deliver the last transcript again |
+| `diktat last [N] [--print \| --copy]` | Deliver the last transcript, or transcript N of the history, again |
+| `diktat history [--json] / clear` | List the transcripts kept, or forget them |
 | `diktat check` | Validate configuration and environment |
 | `diktat models list [--all] / download [ID...] / remove ID / path` | Model management |
 | `diktat devices` | Audio and compute devices |
@@ -527,8 +543,8 @@ words, filler-word removal (per language, also of held sounds such as
 "Ummm") and collapse of repeated words, long-recording chunking, model unload
 timeout, paste methods, clipboard handling, auto-submit, trailing space,
 external script, a hook that rewrites the text before it is pasted (the
-[text filter](#text-filter)), LLM post-processing, pasting or copying the
-last transcript again, muting the sound output while recording, falling back
+[text filter](#text-filter)), LLM post-processing, a transcript history to
+paste or copy a transcript from again, muting the sound output while recording, falling back
 to the default microphone when the configured one is not plugged in, SIGUSR2
 and command-line control, transcribing a WAV file and listing devices from the
 command line.
@@ -541,7 +557,9 @@ and `record`, and the state as an icon for status bars such as dwmblocks.
 Not included:
 
 - GUI, tray, overlay and updater.
-- Transcript history (`diktat last` delivers only the last transcript again).
+- A history kept on disk across reboots, with the recordings: starring
+  transcripts and transcribing a saved recording again (diktat keeps the
+  history in memory and never keeps the audio).
 - A live preview of the text while you speak, and streaming models (diktat
   decodes long dictations in chunks while you speak, but types the text after
   the stop).

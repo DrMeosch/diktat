@@ -18,8 +18,8 @@ use crate::control::{
 };
 use crate::coordinator::{Action, Coordinator, Input, ProfileRule};
 use crate::engine::{self, Engine, EngineOptions};
+use crate::history::{self, History, Transcript};
 use crate::hotkey::{HotkeyEvent, Shortcut};
-use crate::last::{Kept, LastTranscript, Transcript};
 use crate::live::{self, LiveRecording};
 use crate::llm::HttpLlm;
 use crate::mute::{Muter, OutputMute, SystemRunner};
@@ -531,19 +531,35 @@ impl Feedback {
 // The last transcript again
 // ---------------------------------------------------------------------------
 
-/// The last transcript, for the desktop: `diktat last` asked for it.
+/// A transcript kept, for the desktop: `diktat last` asked for it.
 struct Delivery {
     transcript: Transcript,
+    /// Which one, as `diktat history` numbers them: 1 is the last.
+    number: u32,
     output: OutputConfig,
     /// The answer to `diktat last`, once the text is delivered.
     reply: Sender<Response>,
+}
+
+/// How answers and the log name transcript `number` of the history.
+fn transcript_name(number: u32) -> String {
+    match number {
+        1 => "the last transcript".to_string(),
+        n => format!("transcript {n}"),
+    }
 }
 
 /// Deliver what `diktat last` asks for, one after the other, through `sink`,
 /// which the dictations use too.
 fn deliver_all(deliveries: Receiver<Delivery>, mut sink: impl TextSink, notifier: Notifier) {
     for delivery in deliveries {
-        let response = deliver(&mut sink, &delivery.transcript, &delivery.output, &notifier);
+        let response = deliver(
+            &mut sink,
+            &delivery.transcript,
+            delivery.number,
+            &delivery.output,
+            &notifier,
+        );
         let _ = delivery.reply.send(response);
     }
 }
@@ -551,9 +567,11 @@ fn deliver_all(deliveries: Receiver<Delivery>, mut sink: impl TextSink, notifier
 fn deliver(
     sink: &mut impl TextSink,
     transcript: &Transcript,
+    number: u32,
     output: &OutputConfig,
     notifier: &Notifier,
 ) -> Response {
+    let name = transcript_name(number);
     let mut text = transcript.text.clone();
     if output.append_trailing_space {
         text.push(' ');
@@ -561,25 +579,25 @@ fn deliver(
     match sink.emit(&text, output, &transcript.profile) {
         Ok(()) => {
             log::info!(
-                "[{}] delivered the last transcript again ({} chars)",
+                "[{}] delivered {name} again ({} chars)",
                 transcript.profile,
                 transcript.text.chars().count()
             );
             Response::ok(match output.method {
-                OutputMethod::Clipboard => "copied the last transcript to the clipboard",
-                OutputMethod::ExternalScript => "handed the last transcript to output.script",
-                OutputMethod::Direct => "typed the last transcript",
-                _ => "pasted the last transcript",
+                OutputMethod::Clipboard => format!("copied {name} to the clipboard"),
+                OutputMethod::ExternalScript => format!("handed {name} to output.script"),
+                OutputMethod::Direct => format!("typed {name}"),
+                _ => format!("pasted {name}"),
             })
         }
         Err(e) => {
             let error = format!("{e:#}");
-            log::error!("cannot deliver the last transcript: {error}");
+            log::error!("cannot deliver {name}: {error}");
             notifier.notify(Notice::error(
                 format!("Text not delivered ({})", transcript.profile),
-                "cannot deliver the last transcript; the details are in the log",
+                format!("cannot deliver {name}; the details are in the log"),
             ));
-            Response::error(format!("cannot deliver the last transcript: {error}"))
+            Response::error(format!("cannot deliver {name}: {error}"))
         }
     }
 }
@@ -664,8 +682,9 @@ struct Daemon<M> {
     /// Whether shortcuts work, as `diktat status` shows it.
     shortcuts: String,
     status_bar: StatusBar,
-    /// The last transcript delivered, for `diktat last`.
-    last: LastTranscript,
+    /// The last transcript delivered and the ones before it, for `diktat
+    /// last` and `diktat history`.
+    history: History,
     /// The output `diktat last` delivers with, per profile that has its own
     /// (see [`Resolved::last_output`]); the global one for the others.
     last_outputs: HashMap<String, OutputConfig>,
@@ -741,7 +760,12 @@ impl<M: Microphone> Daemon<M> {
             failed: 0,
             shortcuts: "not registered".to_string(),
             status_bar,
-            last: LastTranscript::open(cfg.output.keep_last, resolved.last_file.as_deref()),
+            history: History::open(
+                cfg.output.keep_last,
+                cfg.output.history,
+                resolved.history_file.as_deref(),
+                history::now(),
+            ),
             last_outputs: profiles
                 .iter()
                 .map(|p| (p.name.clone(), resolved.last_output(&p.name).clone()))
@@ -1055,13 +1079,13 @@ impl<M: Microphone> Daemon<M> {
         match report.result {
             Ok(Outcome::Delivered { text, .. }) => {
                 self.completed += 1;
-                self.last.set(&report.profile, &text);
+                self.history.add(&report.profile, &text, history::now());
             }
             Ok(Outcome::DeliveryFailed { text, error }) => {
-                self.last.set(&report.profile, &text);
+                self.history.add(&report.profile, &text, history::now());
                 let mut body =
                     String::from("the text could not be delivered; the details are in the log");
-                if matches!(self.last.get(), Kept::Transcript(_)) {
+                if self.history.last().is_some() {
                     body.push_str("; `diktat last` delivers it again");
                 }
                 let summary = format!("Text not delivered ({})", report.profile);
@@ -1129,10 +1153,10 @@ impl<M: Microphone> Daemon<M> {
             shortcuts: self.shortcuts.clone(),
             completed: self.completed,
             failed: self.failed,
-            last_transcript: match self.last.get() {
-                Kept::Transcript(_) => "kept",
-                Kept::Nothing => "none",
-                Kept::Off => "off",
+            last_transcript: match self.history.last() {
+                _ if !self.history.is_kept() => "off",
+                Some(_) => "kept",
+                None => "none",
             }
             .to_string(),
             microphone: self.microphone.as_ref().map(|m| MicrophoneStatus {
@@ -1166,31 +1190,85 @@ impl<M: Microphone> Daemon<M> {
                     ..Response::ok("")
                 }
             }
-            Request::Last { how } => return self.last(how, reply),
+            Request::Last { how, number } => {
+                return self.last(how, number.unwrap_or(1), reply);
+            }
+            Request::History => self.list_history(),
+            Request::ClearHistory => self.clear_history(),
         };
         let _ = reply.send(response);
     }
 
-    /// `diktat last`: deliver the last transcript again, with the output of
-    /// the profile it came from when that has its own, else the global
-    /// `output` section; or as `how` says.
+    /// Forget the transcripts that are past `output.history` by now.
+    fn prune_history(&mut self) {
+        self.history.prune(history::now());
+    }
+
+    /// `diktat history`: the transcripts kept, newest first.
+    fn list_history(&mut self) -> Response {
+        if !self.history.is_kept() {
+            return Response::error("no transcripts are kept (output.keep_last is false)");
+        }
+        self.prune_history();
+        Response {
+            history: Some(self.history.entries().to_vec()),
+            ..Response::ok("")
+        }
+    }
+
+    /// `diktat history clear`: forget every transcript kept.
+    fn clear_history(&mut self) -> Response {
+        if !self.history.is_kept() {
+            return Response::ok("no transcripts are kept (output.keep_last is false)");
+        }
+        match self.history.clear() {
+            0 => Response::ok("no transcript was kept"),
+            1 => Response::ok("forgot 1 transcript"),
+            n => Response::ok(format!("forgot {n} transcripts")),
+        }
+    }
+
+    /// `diktat last [N]`: deliver transcript `number` of the history (1 is
+    /// the last one) again, with the output of the profile it came from
+    /// when that has its own, else the global `output` section; or as `how`
+    /// says.
     /// What goes to the desktop is delivered by the output thread, which
     /// answers on `reply` once it is done.
-    fn last(&self, how: LastDelivery, reply: Sender<Response>) {
+    fn last(&mut self, how: LastDelivery, number: u32, reply: Sender<Response>) {
         let answer = |response| {
             let _ = reply.send(response);
         };
-        let transcript = match self.last.get() {
-            Kept::Transcript(t) => t.clone(),
-            Kept::Nothing => {
+        if !self.history.is_kept() {
+            return answer(Response::error(
+                "the last transcript is not kept (output.keep_last is false)",
+            ));
+        }
+        self.prune_history();
+        let entries = self.history.entries();
+        let index = usize::try_from(number)
+            .unwrap_or(usize::MAX)
+            .saturating_sub(1);
+        let transcript = match entries.get(index) {
+            Some(t) => t.clone(),
+            None if entries.is_empty() => {
                 return answer(Response::error(
                     "no transcript is kept yet: dictate something first",
                 ))
             }
-            Kept::Off => {
-                return answer(Response::error(
-                    "the last transcript is not kept (output.keep_last is false)",
-                ))
+            None if self.history.keeps_only_the_last() => {
+                return answer(Response::error(format!(
+                    "there is no transcript {number}: only the last one is kept \
+                     (output.history.keep is 0)"
+                )))
+            }
+            None => {
+                return answer(Response::error(format!(
+                    "there is no transcript {number}: {} kept (`diktat history` lists them)",
+                    match entries.len() {
+                        1 => "1 is".to_string(),
+                        n => format!("{n} are"),
+                    }
+                )))
             }
         };
         let output = self
@@ -1208,14 +1286,16 @@ impl<M: Microphone> Daemon<M> {
             LastDelivery::Output => output,
         };
         match (output.method, &self.desktop) {
-            (OutputMethod::None, _) => answer(Response::ok(
-                "output.method is none: the last transcript was not delivered",
-            )),
+            (OutputMethod::None, _) => answer(Response::ok(format!(
+                "output.method is none: {} was not delivered",
+                transcript_name(number)
+            ))),
             // The daemon's stdout is not where the user looks.
             (OutputMethod::Stdout, _) | (_, None) => answer(Response::print(transcript.text)),
             (_, Some(desktop)) => {
                 let delivery = Delivery {
                     transcript,
+                    number,
                     output,
                     reply,
                 };
@@ -1541,7 +1621,10 @@ pub fn run(resolved: Resolved, options: RunOptions) -> Result<()> {
                 }
             }
             Ok(Event::Report(report)) => daemon.report(report),
-            Err(RecvTimeoutError::Timeout) => daemon.input(Input::Tick),
+            Err(RecvTimeoutError::Timeout) => {
+                daemon.input(Input::Tick);
+                daemon.prune_history();
+            }
             Err(RecvTimeoutError::Disconnected) => break Ok(()),
         }
         daemon.pump();
@@ -2886,19 +2969,42 @@ profiles:
     }
 
     fn last(how: LastDelivery) -> Request {
-        Request::Last { how }
+        Request::Last { how, number: None }
+    }
+
+    fn earlier(number: u32, how: LastDelivery) -> Request {
+        Request::Last {
+            how,
+            number: Some(number),
+        }
     }
 
     /// Ask for the last transcript with a desktop to deliver to: what the
     /// output thread is asked to deliver.
     fn last_delivery(t: &mut Rig, how: LastDelivery) -> Delivery {
+        delivery_of(t, last(how))
+    }
+
+    /// What the output thread is asked to deliver for `request`.
+    fn delivery_of(t: &mut Rig, request: Request) -> Delivery {
         let (desktop, deliveries) = mpsc::channel();
         t.daemon.desktop = Some(desktop);
         let (reply, answer) = mpsc::channel();
-        t.daemon.control(last(how), reply);
+        t.daemon.control(request, reply);
         let delivery = deliveries.try_recv().expect("a delivery");
         assert!(answer.try_recv().is_err(), "the output thread answers");
         delivery
+    }
+
+    /// The texts `diktat history` lists, newest first.
+    fn listed(t: &mut Rig) -> Vec<String> {
+        let r = ask(&mut t.daemon, Request::History);
+        assert!(r.ok, "{r:?}");
+        r.history
+            .expect("a history")
+            .into_iter()
+            .map(|t| t.text)
+            .collect()
     }
 
     #[test]
@@ -3112,24 +3218,217 @@ profiles:
             .report(delivered_from(1, "beta", text("some words")));
         let r = ask(&mut t.daemon, last(LastDelivery::Print));
         assert!(!r.ok && r.message.contains("keep_last"), "{r:?}");
+        let r = ask(&mut t.daemon, earlier(2, LastDelivery::Print));
+        assert!(!r.ok && r.message.contains("keep_last"), "{r:?}");
         assert_eq!(t.daemon.status().last_transcript, "off");
+        let r = ask(&mut t.daemon, Request::History);
+        assert!(!r.ok && r.message.contains("keep_last"), "{r:?}");
+        assert_eq!(r.history, None);
+        let r = ask(&mut t.daemon, Request::ClearHistory);
+        assert!(r.ok && r.message.contains("keep_last"), "{r:?}");
+    }
+
+    /// The history of `t`, kept in `file`, as the daemon opens it.
+    fn keep_in(t: &mut Rig, file: &Path) {
+        let output = &t.resolved.config.output;
+        t.daemon.history =
+            History::open(output.keep_last, output.history, Some(file), history::now());
     }
 
     #[test]
-    fn the_last_transcript_survives_a_restart_of_the_daemon() {
+    fn the_history_survives_a_restart_of_the_daemon() {
         let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("diktat/last");
+        let file = dir.path().join("diktat/history");
         let mut t = rig(LAST_CONFIG);
-        t.daemon.last = LastTranscript::open(true, Some(&file));
+        keep_in(&mut t, &file);
         t.daemon
-            .report(delivered_from(1, "alpha", text("before the crash")));
+            .report(delivered_from(1, "alpha", text("own words")));
+        t.daemon
+            .report(delivered_from(2, "beta", text("before the crash")));
         drop(t);
 
         let mut t = rig(LAST_CONFIG);
-        t.daemon.last = LastTranscript::open(true, Some(&file));
+        keep_in(&mut t, &file);
+        assert_eq!(listed(&mut t), ["before the crash", "own words"]);
         let d = last_delivery(&mut t, LastDelivery::Output);
         assert_eq!(d.transcript.text, "before the crash");
+        let d = delivery_of(&mut t, earlier(2, LastDelivery::Output));
+        assert_eq!(d.transcript.text, "own words");
         assert_eq!(d.output.method, OutputMethod::Direct, "still alpha's own");
+    }
+
+    #[test]
+    fn the_history_lists_what_became_the_last_transcript_newest_first() {
+        let mut t = rig(LAST_CONFIG);
+        assert_eq!(listed(&mut t), Vec::<String>::new());
+        t.daemon
+            .report(delivered_from(1, "alpha", text("first words")));
+        t.daemon.report(delivered_from(
+            2,
+            "beta",
+            Ok(Outcome::DeliveryFailed {
+                text: "lost words".into(),
+                error: "cannot paste".into(),
+            }),
+        ));
+        for outcome in [
+            Ok(Outcome::NoSpeech),
+            Ok(Outcome::EmptyTranscript),
+            Ok(Outcome::Cancelled),
+            Err(anyhow::anyhow!("cannot transcribe")),
+            text(""),
+        ] {
+            t.daemon.report(delivered_from(3, "alpha", outcome));
+        }
+        t.daemon
+            .report(delivered_from(4, "alpha", text("third words")));
+
+        let r = ask(&mut t.daemon, Request::History);
+        let entries = r.history.unwrap();
+        let profiles: Vec<_> = entries.iter().map(|t| t.profile.as_str()).collect();
+        assert_eq!(profiles, ["alpha", "beta", "alpha"]);
+        assert_eq!(listed(&mut t), ["third words", "lost words", "first words"]);
+        assert!(entries.windows(2).all(|w| w[0].time >= w[1].time));
+        // The newest is the last transcript.
+        let r = ask(&mut t.daemon, last(LastDelivery::Print));
+        assert_eq!(r, Response::print(entries[0].text.clone()));
+        // The status never shows the texts.
+        let status = serde_json::to_string(&t.daemon.status()).unwrap();
+        assert!(!status.contains("words"), "{status}");
+    }
+
+    #[test]
+    fn an_earlier_transcript_goes_out_like_the_last_one() {
+        let mut t = rig(LAST_CONFIG);
+        let global = t.resolved.output.clone();
+        t.daemon
+            .report(delivered_from(1, "alpha", text("own words")));
+        t.daemon
+            .report(delivered_from(2, "beta", text("plain words")));
+        t.daemon
+            .report(delivered_from(3, "removed", text("gone words")));
+
+        // Each with the output of its profile: alpha's own, else the global one.
+        let d = delivery_of(&mut t, earlier(3, LastDelivery::Output));
+        assert_eq!(d.transcript.text, "own words");
+        assert_eq!(d.number, 3);
+        assert_eq!(d.output.method, OutputMethod::Direct);
+        assert_eq!(d.output.auto_submit, global.auto_submit);
+        let d = delivery_of(&mut t, earlier(2, LastDelivery::Output));
+        assert_eq!(d.transcript.text, "plain words");
+        assert_eq!(d.output, global);
+        let d = delivery_of(&mut t, earlier(1, LastDelivery::Output));
+        assert_eq!(d.transcript.text, "gone words");
+        assert_eq!(d.output, global);
+
+        // --copy copies exactly the text, --print prints it.
+        let d = delivery_of(&mut t, earlier(3, LastDelivery::Copy));
+        assert_eq!(d.output.method, OutputMethod::Clipboard);
+        assert!(!d.output.append_trailing_space);
+        let r = ask(&mut t.daemon, earlier(2, LastDelivery::Print));
+        assert_eq!(r, Response::print("plain words"));
+        // Delivering one again does not make it the last transcript.
+        assert_eq!(listed(&mut t), ["gone words", "plain words", "own words"]);
+
+        // One that is not there.
+        let r = ask(&mut t.daemon, earlier(4, LastDelivery::Print));
+        assert!(!r.ok, "{r:?}");
+        assert!(
+            r.message.contains("no transcript 4") && r.message.contains("3 are kept"),
+            "{r:?}"
+        );
+        // A dry run prints it.
+        t.daemon.desktop = None;
+        let r = ask(&mut t.daemon, earlier(2, LastDelivery::Output));
+        assert_eq!(r, Response::print("plain words"));
+    }
+
+    #[test]
+    fn the_output_thread_names_the_transcript_it_delivered() {
+        let transcript = Transcript {
+            time: 0,
+            profile: "beta".into(),
+            text: "some words".into(),
+        };
+        let output = OutputConfig::default();
+        let notifier = Notifier::default();
+        let mut typed = Typed::default();
+        let r = deliver(&mut typed, &transcript, 1, &output, &notifier);
+        assert!(r.ok && r.message.contains("the last transcript"), "{r:?}");
+        let r = deliver(&mut typed, &transcript, 3, &output, &notifier);
+        assert!(r.ok && r.message.contains("transcript 3"), "{r:?}");
+        let r = deliver(&mut FailingSink, &transcript, 3, &output, &notifier);
+        assert!(!r.ok && r.message.contains("transcript 3"), "{r:?}");
+    }
+
+    #[test]
+    fn without_earlier_transcripts_last_n_says_why() {
+        let mut t = rig(LAST_CONFIG);
+        let r = ask(&mut t.daemon, earlier(2, LastDelivery::Print));
+        assert!(!r.ok && r.message.contains("no transcript"), "{r:?}");
+
+        let yaml = LAST_CONFIG.replace(
+            "  method: ctrl_shift_v\n",
+            "  method: ctrl_shift_v\n  history: {keep: 0}\n",
+        );
+        let mut t = rig(&yaml);
+        t.daemon.report(delivered_from(1, "beta", text("one")));
+        t.daemon.report(delivered_from(2, "beta", text("two")));
+        assert_eq!(listed(&mut t), ["two"]);
+        let r = ask(&mut t.daemon, earlier(2, LastDelivery::Print));
+        assert!(!r.ok && r.message.contains("history.keep is 0"), "{r:?}");
+        let r = ask(&mut t.daemon, earlier(1, LastDelivery::Print));
+        assert_eq!(r, Response::print("two"));
+    }
+
+    #[test]
+    fn clearing_the_history_forgets_the_last_transcript_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("diktat/history");
+        let mut t = rig(LAST_CONFIG);
+        keep_in(&mut t, &file);
+        t.daemon.report(delivered_from(1, "beta", text("one")));
+        t.daemon.report(delivered_from(2, "beta", text("two")));
+        assert!(file.exists());
+        let r = ask(&mut t.daemon, Request::ClearHistory);
+        assert_eq!(r, Response::ok("forgot 2 transcripts"));
+        assert!(!file.exists());
+        assert_eq!(listed(&mut t), Vec::<String>::new());
+        let r = ask(&mut t.daemon, last(LastDelivery::Print));
+        assert!(!r.ok && r.message.contains("no transcript"), "{r:?}");
+        assert_eq!(t.daemon.status().last_transcript, "none");
+        let r = ask(&mut t.daemon, Request::ClearHistory);
+        assert!(r.ok, "{r:?}");
+    }
+
+    #[test]
+    fn old_transcripts_are_forgotten_while_the_daemon_runs() {
+        let yaml = LAST_CONFIG.replace(
+            "  method: ctrl_shift_v\n",
+            "  method: ctrl_shift_v\n  history: {max_age_hours: 1}\n",
+        );
+        let mut t = rig(&yaml);
+        let now = history::now();
+        // Dictated more than an hour ago, as a fake clock has it: within an
+        // hour of each other, so each one added keeps the ones before.
+        t.daemon.history.add("beta", "two hours ago", now - 7200);
+        t.daemon.history.add("beta", "90 minutes ago", now - 5400);
+        t.daemon.history.add("beta", "75 minutes ago", now - 4500);
+        assert_eq!(t.daemon.history.entries().len(), 3);
+        // Reading prunes: what is past its age is not listed nor delivered.
+        // The last transcript stays, as `diktat last` keeps it.
+        assert_eq!(listed(&mut t), ["75 minutes ago"]);
+        let r = ask(&mut t.daemon, earlier(2, LastDelivery::Print));
+        assert!(!r.ok && r.message.contains("1 is kept"), "{r:?}");
+
+        // So does the wait between events, with nothing read.
+        t.daemon.history.add("beta", "30 minutes ago", now - 1800);
+        t.daemon.history.add("beta", "20 minutes ago", now - 1200);
+        assert_eq!(t.daemon.history.entries().len(), 3);
+        t.daemon.prune_history();
+        assert_eq!(t.daemon.history.entries().len(), 2);
+        let r = ask(&mut t.daemon, earlier(2, LastDelivery::Print));
+        assert_eq!(r, Response::print("30 minutes ago"));
     }
 
     struct FailingSink;
@@ -3147,6 +3446,7 @@ profiles:
         let sink = shared.clone();
         let thread = std::thread::spawn(move || deliver_all(rx, sink, Notifier::default()));
         let transcript = Transcript {
+            time: 0,
             profile: "beta".into(),
             text: "some words".into(),
         };
@@ -3158,6 +3458,7 @@ profiles:
         deliveries
             .send(Delivery {
                 transcript: transcript.clone(),
+                number: 1,
                 output: output.clone(),
                 reply,
             })
@@ -3170,7 +3471,7 @@ profiles:
         assert_eq!(shared.lock().unwrap().0, ["some words "]);
 
         let (notifier, notices) = Notifier::channel();
-        let r = deliver(&mut FailingSink, &transcript, &output, &notifier);
+        let r = deliver(&mut FailingSink, &transcript, 1, &output, &notifier);
         assert!(!r.ok, "{r:?}");
         assert!(r.message.contains("not found"), "{r:?}");
         // The desktop shows it too, for a `diktat last` bound to a key.

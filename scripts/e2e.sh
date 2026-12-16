@@ -8,8 +8,9 @@
 # checksum, the ALSA capture and playback path (cpal), resampling, Silero VAD,
 # the speech engine, the control socket, SIGUSR2, the external-script output,
 # the text filter that rewrites one profile's text before that output,
-# the status file and signal for status bars, the last transcript delivered
-# again after a restart of the daemon (`diktat last`), the warnings for a
+# the status file and signal for status bars, the transcript history listed
+# and delivered again after a restart of the daemon (`diktat history`,
+# `diktat last`, `diktat last 2`), the warnings for a
 # microphone that delivers only digital silence or whose source is muted, the
 # answer of `diktat start` when the recording cannot start, the speaker muted
 # with pactl while recording (`audio.mute_output`), a daemon without a
@@ -70,7 +71,7 @@ unset DISPLAY WAYLAND_DISPLAY PULSE_SERVER JOURNAL_STREAM
 export DBUS_SESSION_BUS_ADDRESS=unix:path=$work/run/no-bus
 out=$work/typed.tsv
 # A directory kept from an earlier run must not add to this run's results.
-rm -rf "$work/audio" "$out"
+rm -rf "$work/audio" "$out" "$XDG_RUNTIME_DIR/diktat"
 mkdir -p "$XDG_CONFIG_HOME/diktat" "$XDG_DATA_HOME" "$XDG_RUNTIME_DIR" "$work/audio"
 # --save-audio refuses a directory other users can write to, whatever the umask.
 chmod 700 "$XDG_RUNTIME_DIR" "$work/audio"
@@ -585,12 +586,12 @@ daemon_pid=
 [ ! -e "$XDG_RUNTIME_DIR/diktat.sock" ] || fail "the control socket was left behind"
 bar_shows "(no file)" "$signals"
 
-step "the last transcript again, after a restart of the daemon"
-last_file=$XDG_RUNTIME_DIR/diktat/last
-if [ -f "$last_file" ] && [ "$(stat -c '%a' "$last_file")" = 600 ]; then
-    pass "the last transcript is kept in a private file"
+step "the transcript history again, after a restart of the daemon"
+history_file=$XDG_RUNTIME_DIR/diktat/history
+if [ -f "$history_file" ] && [ "$(stat -c '%a' "$history_file")" = 600 ]; then
+    pass "the transcripts are kept in a private file"
 else
-    fail "no private file holds the last transcript ($(stat -c '%a' "$last_file" 2>&1))"
+    fail "no private file holds the transcripts ($(stat -c '%a' "$history_file" 2>&1))"
 fi
 printf '$ %s\n' "$bin run --debug &"
 "$bin" run --debug >>"$work/daemon.out" 2>>"$daemon_log" &
@@ -618,6 +619,35 @@ if [ "$(cat "$work/last.txt")" = "$(sed -n 2p "$out" | cut -f2-)" ]; then
     pass "diktat last --print printed the last transcript"
 else
     fail "diktat last --print printed something else"
+fi
+# Both dictations are listed, the newest first, as they were delivered.
+run "$bin" history
+run "$bin" history --json | tee "$work/history.json"
+listed=$(python3 -c '
+import json, sys
+for e in json.load(open(sys.argv[1])):
+    print(e["number"], e["profile"], e["text"], sep="\t")
+' "$work/history.json")
+expected=$(printf '1\t%s\n2\t%s' "$(sed -n 2p "$out")" "$(sed -n 1p "$out")")
+if [ "$listed" = "$expected" ]; then
+    pass "diktat history lists both dictations, the newest first"
+else
+    fail "diktat history listed $(printf '%q' "$listed")"
+fi
+# The older one goes to the script once more, from its own profile.
+run "$bin" last 2
+run cat "$out"
+if [ "$(typed_lines)" -eq 4 ] && [ "$(sed -n 4p "$out")" = "$(sed -n 1p "$out")" ]; then
+    pass "diktat last 2 handed the older transcript to the script again"
+else
+    fail "diktat last 2 did not hand the older transcript to the script again"
+fi
+run "$bin" history clear
+run "$bin" history --json | tee "$work/history.json"
+if [ "$(tr -d '[:space:]' <"$work/history.json")" = "[]" ] && [ ! -e "$history_file" ]; then
+    pass "diktat history clear forgot the transcripts"
+else
+    fail "diktat history clear left transcripts behind"
 fi
 run kill -TERM "$daemon_pid"
 wait "$daemon_pid" || fail "the restarted daemon exited with status $?"

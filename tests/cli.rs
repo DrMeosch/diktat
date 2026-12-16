@@ -91,6 +91,7 @@ fn help_lists_the_commands() {
         "cancel",
         "status",
         "last",
+        "history",
         "check",
         "models",
         "devices",
@@ -104,8 +105,24 @@ fn help_lists_the_commands() {
         text.contains("--print") && text.contains("--copy"),
         "{text}"
     );
+    assert!(text.contains("[NUMBER]"), "{text}");
     // One way at a time.
     let o = diktat(&["last", "--print", "--copy"]);
+    assert_failed(&o);
+    // Transcripts are numbered from 1, the last one.
+    for number in ["0", "-1", "two"] {
+        let o = diktat(&["--socket", "/nonexistent/diktat.sock", "last", number]);
+        assert_failed(&o);
+        assert!(
+            !stderr(&o).contains("cannot reach"),
+            "{number}: {}",
+            stderr(&o)
+        );
+    }
+    let o = diktat(&["history", "--help"]);
+    let text = stdout(&o);
+    assert!(text.contains("--json") && text.contains("clear"), "{text}");
+    let o = diktat(&["history", "--json", "clear"]);
     assert_failed(&o);
     let o = diktat(&["run", "--help"]);
     let text = stdout(&o);
@@ -167,6 +184,52 @@ fn check_shows_the_notification_settings_and_whether_they_can_be_shown() {
     let text = stdout(&o);
     assert!(text.contains("desktop notifications: off"), "{text}");
     assert!(!text.contains("warning: desktop notifications"), "{text}");
+}
+
+#[test]
+fn check_shows_which_transcripts_are_kept_and_where() {
+    let dir = tempfile::tempdir().unwrap();
+    let (model, _) = any_model();
+    let check = |output: &str, runtime: Option<&str>| {
+        let config = write(
+            dir.path(),
+            "config.yml",
+            &format!("{output}profiles:\n  a:\n    model: {model}\n"),
+        );
+        let mut c = command(&["-c", &config, "check"]);
+        if let Some(runtime) = runtime {
+            c.env("XDG_RUNTIME_DIR", runtime);
+        }
+        let o = c.output().unwrap();
+        assert_succeeded(&o);
+        let text = stdout(&o);
+        text.lines()
+            .find(|l| l.starts_with("transcripts kept:"))
+            .unwrap_or_else(|| panic!("no line about the transcripts in:\n{text}"))
+            .to_string()
+    };
+    let line = check(
+        "output:\n  history: {keep: 3, max_age_hours: 2}\n",
+        Some("/run/user/1000"),
+    );
+    assert_eq!(
+        line,
+        "transcripts kept: the last one and up to 3 before it from the last 2 hours, \
+         in /run/user/1000/diktat/history"
+    );
+    let line = check("output:\n  history: {keep: 3, max_age_hours: null}\n", None);
+    assert_eq!(
+        line,
+        "transcripts kept: the last one and up to 3 before it, \
+         in memory (XDG_RUNTIME_DIR is not set)"
+    );
+    let line = check("output:\n  history: {keep: 0}\n", None);
+    assert!(
+        line.contains("the last one and no transcript before it"),
+        "{line}"
+    );
+    let line = check("output:\n  keep_last: false\n", Some("/run/user/1000"));
+    assert_eq!(line, "transcripts kept: none (output.keep_last: false)");
 }
 
 #[test]
@@ -270,6 +333,10 @@ fn client_commands_report_a_missing_daemon() {
         vec!["stop"],
         vec!["last"],
         vec!["last", "--print"],
+        vec!["last", "2", "--copy"],
+        vec!["history"],
+        vec!["history", "--json"],
+        vec!["history", "clear"],
     ] {
         let mut args = vec!["--socket", "/nonexistent/diktat.sock"];
         args.extend(command);

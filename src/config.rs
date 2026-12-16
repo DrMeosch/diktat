@@ -388,6 +388,9 @@ pub struct OutputConfig {
     pub filter: Option<FilterConfig>,
     /// Keep the last transcript delivered for `diktat last` (global only).
     pub keep_last: bool,
+    /// How many transcripts before the last one are kept, and for how long
+    /// (global only).
+    pub history: HistoryConfig,
 }
 
 impl Default for OutputConfig {
@@ -404,7 +407,53 @@ impl Default for OutputConfig {
             script: None,
             filter: None,
             keep_last: true,
+            history: HistoryConfig::default(),
         }
+    }
+}
+
+/// The transcripts kept before the last one, for `diktat history` and
+/// `diktat last N` (`output.history`). The last transcript itself is kept
+/// until the next one replaces it, whatever these say.
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, default)]
+pub struct HistoryConfig {
+    /// How many transcripts before the last one are kept; 0 = only the last.
+    pub keep: usize,
+    /// Earlier transcripts older than this are forgotten; `None` = no age
+    /// limit.
+    pub max_age_hours: Option<u64>,
+}
+
+impl Default for HistoryConfig {
+    fn default() -> Self {
+        HistoryConfig {
+            keep: 20,
+            max_age_hours: Some(24),
+        }
+    }
+}
+
+impl HistoryConfig {
+    /// The most transcripts before the last one that may be kept: the
+    /// history stays small, so that writing it after every dictation and
+    /// listing it stay quick.
+    pub const MAX_KEEP: usize = 100;
+
+    /// How long an earlier transcript is kept, in seconds.
+    pub fn max_age_secs(&self) -> Option<i64> {
+        self.max_age_hours
+            .map(|hours| i64::try_from(hours.saturating_mul(3600)).unwrap_or(i64::MAX))
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.keep > Self::MAX_KEEP {
+            bail!("output.history.keep must be at most {}", Self::MAX_KEEP);
+        }
+        if self.max_age_hours == Some(0) {
+            bail!("output.history.max_age_hours must be at least 1, or null for no age limit");
+        }
+        Ok(())
     }
 }
 
@@ -501,6 +550,7 @@ impl OutputConfig {
                 None => self.filter.clone(),
             },
             keep_last: self.keep_last,
+            history: self.history,
         }
     }
 }
@@ -954,9 +1004,10 @@ pub struct Resolved {
     pub status_file: PathBuf,
     /// The global `output` section, with `script` expanded.
     pub output: OutputConfig,
-    /// Where the last transcript is kept across restarts of the daemon;
-    /// `None` without a runtime directory (then it is kept in memory only).
-    pub last_file: Option<PathBuf>,
+    /// Where the last transcript and the ones before it are kept across
+    /// restarts of the daemon; `None` without a runtime directory (then they
+    /// are kept in memory only).
+    pub history_file: Option<PathBuf>,
     /// Names the sound output a recording muted (`audio.mute_output`), so
     /// that the next start restores it should the daemon be killed.
     pub mute_marker: PathBuf,
@@ -1018,6 +1069,7 @@ impl Config {
         if let Some(filter) = &self.output.filter {
             filter.validate().context("output.filter")?;
         }
+        self.output.history.validate()?;
 
         let cancel_shortcut = match &self.hotkeys.cancel {
             Some(s) => Some(parse_shortcut(s).context("hotkeys.cancel")?),
@@ -1142,7 +1194,7 @@ impl Config {
             catalog,
             status_file,
             output,
-            last_file: default_last_path(env),
+            history_file: default_history_path(env),
             mute_marker: default_mute_marker_path(env),
         })
     }
@@ -1315,14 +1367,15 @@ fn expand_paths(output: OutputConfig) -> OutputConfig {
     }
 }
 
-/// The last transcript, for `diktat last`: `$XDG_RUNTIME_DIR/diktat/last`.
-/// The runtime directory is in memory and private to the user, so the
-/// transcript is gone after logout or reboot. Without one there is no such
-/// place: the transcript must never reach a disk.
-pub fn default_last_path(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+/// The last transcript and the ones before it, for `diktat last` and
+/// `diktat history`: `$XDG_RUNTIME_DIR/diktat/history`. The runtime
+/// directory is in memory and private to the user, so the transcripts are
+/// gone after logout or reboot. Without one there is no such place: the
+/// transcripts must never reach a disk.
+pub fn default_history_path(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
     env("XDG_RUNTIME_DIR")
         .filter(|d| d.starts_with('/'))
-        .map(|dir| PathBuf::from(dir).join("diktat").join("last"))
+        .map(|dir| PathBuf::from(dir).join("diktat").join("history"))
 }
 
 /// The sound output a recording muted: `$XDG_RUNTIME_DIR/diktat/muted`, or
@@ -1634,19 +1687,19 @@ profiles:
     }
 
     #[test]
-    fn the_last_transcript_is_kept_in_the_runtime_directory_or_nowhere_on_disk() {
+    fn the_transcripts_are_kept_in_the_runtime_directory_or_nowhere_on_disk() {
         let runtime = |k: &str| (k == "XDG_RUNTIME_DIR").then(|| "/run/user/1000".to_string());
         assert_eq!(
-            default_last_path(&runtime).as_deref(),
-            Some(Path::new("/run/user/1000/diktat/last"))
+            default_history_path(&runtime).as_deref(),
+            Some(Path::new("/run/user/1000/diktat/history"))
         );
         let r = Config::from_yaml(MINIMAL)
             .unwrap()
             .resolve_with(&runtime)
             .unwrap();
-        assert_eq!(r.last_file, default_last_path(&runtime));
+        assert_eq!(r.history_file, default_history_path(&runtime));
         assert_eq!(
-            r.last_file.as_deref().unwrap().parent(),
+            r.history_file.as_deref().unwrap().parent(),
             r.status_file.parent()
         );
         // Without a runtime directory, also with a relative one, there is no
@@ -1660,7 +1713,7 @@ profiles:
                     .find(|(name, _)| *name == k)
                     .map(|(_, v)| v.to_string())
             };
-            assert_eq!(default_last_path(&env), None, "{vars:?}");
+            assert_eq!(default_history_path(&env), None, "{vars:?}");
         }
     }
 
@@ -1683,9 +1736,38 @@ profiles:
         // The global output gets its script expanded like a profile's.
         assert!(!r.output.script.as_ref().unwrap().starts_with("~"));
         // Keeping is global: a profile cannot change it.
-        let err =
-            resolve("profiles:\n  a:\n    model: x\n    output: {keep_last: false}\n").unwrap_err();
-        assert!(format!("{err:#}").contains("keep_last"), "{err:#}");
+        for setting in ["keep_last: false", "history: {keep: 3}"] {
+            let yaml = format!("profiles:\n  a:\n    model: x\n    output: {{{setting}}}\n");
+            let err = resolve(&yaml).unwrap_err();
+            let key = setting.split(':').next().unwrap();
+            assert!(format!("{err:#}").contains(key), "{err:#}");
+        }
+    }
+
+    #[test]
+    fn history_settings_are_checked() {
+        let history = |yaml: &str| resolve(&format!("output:\n  history: {yaml}\n{MINIMAL}"));
+        let r = history("{keep: 0, max_age_hours: null}").unwrap();
+        assert_eq!(r.config.output.history.keep, 0);
+        assert_eq!(r.config.output.history.max_age_secs(), None);
+        let r = history("{keep: 5, max_age_hours: 2}").unwrap();
+        assert_eq!(r.config.output.history.keep, 5);
+        assert_eq!(r.config.output.history.max_age_secs(), Some(7200));
+        // Every profile has the global history.
+        assert_eq!(r.profiles[0].output.history, r.config.output.history);
+        history(&format!("{{keep: {}}}", HistoryConfig::MAX_KEEP)).unwrap();
+        // An age that does not fit is no age limit in practice, not an overflow.
+        let r = history(&format!("{{max_age_hours: {}}}", u64::MAX)).unwrap();
+        assert_eq!(r.config.output.history.max_age_secs(), Some(i64::MAX));
+        for (yaml, key) in [
+            (format!("{{keep: {}}}", HistoryConfig::MAX_KEEP + 1), "keep"),
+            ("{keep: -1}".to_string(), "keep"),
+            ("{max_age_hours: 0}".to_string(), "max_age_hours"),
+            ("{max_age_days: 1}".to_string(), "max_age_days"),
+        ] {
+            let err = history(&yaml).unwrap_err();
+            assert!(format!("{err:#}").contains(key), "{yaml}: {err:#}");
+        }
     }
 
     #[test]

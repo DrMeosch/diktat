@@ -305,7 +305,9 @@ dbus_pid=$(dbus-daemon --config-file="$work/session-bus.conf" --fork --print-pid
 export DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus
 pipewire >"$work/pipewire.log" 2>&1 &
 server_pids+=($!)
-await test -S "$XDG_RUNTIME_DIR/pipewire-0" || { fail "PipeWire did not start"; exit 1; }
+# The socket file exists before PipeWire accepts connections, and a
+# WirePlumber started in between gives up with "Failed to connect to PipeWire".
+await wpctl status || { fail "PipeWire did not start"; exit 1; }
 wireplumber >"$work/wireplumber.log" 2>&1 &
 server_pids+=($!)
 pipewire-pulse >"$work/pipewire-pulse.log" 2>&1 &

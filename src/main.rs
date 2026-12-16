@@ -17,6 +17,7 @@ use diktat::control::{self, LastDelivery, Request};
 use diktat::daemon::{self, RunOptions};
 use diktat::engine::{self, CustomWordsUse, Engine};
 use diktat::filter;
+use diktat::history::{self, Transcript};
 use diktat::llm::HttpLlm;
 use diktat::mute;
 use diktat::notify::{SessionBus, SESSION_BUS_HINT};
@@ -62,15 +63,29 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Deliver the last transcript again: with the output of the profile it
-    /// came from when that has its own, else the global output
+    /// Deliver the last transcript again, or an earlier one: with the output
+    /// of the profile it came from when that has its own, else the global
+    /// output
     Last {
+        /// Which transcript, as `diktat history` numbers them: 2 is the one
+        /// before the last [default: 1, the last]
+        #[arg(value_parser = clap::value_parser!(u32).range(1..))]
+        number: Option<u32>,
         /// Print it to stdout instead
         #[arg(long, conflicts_with = "copy")]
         print: bool,
         /// Copy it to the clipboard instead
         #[arg(long)]
         copy: bool,
+    },
+    /// List the transcripts kept for `diktat last N`, newest first
+    #[command(args_conflicts_with_subcommands = true)]
+    History {
+        #[command(subcommand)]
+        command: Option<HistoryCommand>,
+        /// Print them as JSON, with their whole text
+        #[arg(long)]
+        json: bool,
     },
     /// Validate the configuration and the environment
     Check,
@@ -110,6 +125,12 @@ struct RunArgs {
     /// private; recordings stay until you delete them)
     #[arg(long, value_name = "DIR")]
     save_audio: Option<PathBuf>,
+}
+
+#[derive(Subcommand)]
+enum HistoryCommand {
+    /// Forget every transcript kept, the last one too
+    Clear,
 }
 
 #[derive(Subcommand)]
@@ -282,14 +303,32 @@ fn dispatch(cli: &Cli) -> Result<ExitCode> {
         Command::Stop => return client(cli, Request::Stop),
         Command::Cancel => return client(cli, Request::Cancel),
         Command::Status { json } => return status(cli, *json),
-        Command::Last { print, copy } => {
+        Command::Last {
+            number,
+            print,
+            copy,
+        } => {
             let how = match (print, copy) {
                 (true, _) => LastDelivery::Print,
                 (_, true) => LastDelivery::Copy,
                 _ => LastDelivery::Output,
             };
-            return client(cli, Request::Last { how });
+            return client(
+                cli,
+                Request::Last {
+                    how,
+                    number: *number,
+                },
+            );
         }
+        Command::History {
+            command: Some(HistoryCommand::Clear),
+            ..
+        } => return client(cli, Request::ClearHistory),
+        Command::History {
+            command: None,
+            json,
+        } => return list_history(cli, *json),
         Command::Check => return check(cli),
         Command::Models { command } => models(cli, command)?,
         Command::Devices => devices(),
@@ -367,6 +406,77 @@ fn status(cli: &Cli, json: bool) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// How long a text may be in the list of `diktat history`.
+const HISTORY_TEXT_CHARS: usize = 60;
+
+fn list_history(cli: &Cli, json: bool) -> Result<ExitCode> {
+    let response = control::send(&socket_path(cli), &Request::History)?;
+    if !response.ok {
+        eprintln!("error: {}", response.message);
+        return Ok(ExitCode::FAILURE);
+    }
+    let entries = response
+        .history
+        .ok_or_else(|| anyhow!("daemon sent no history: {}", response.message))?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&history_json(&entries))?);
+        return Ok(ExitCode::SUCCESS);
+    }
+    if entries.is_empty() {
+        println!("no transcript is kept yet: dictate something first");
+        return Ok(ExitCode::SUCCESS);
+    }
+    let zone = jiff::tz::TimeZone::system();
+    let now = history::now();
+    let rows: Vec<_> = entries
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            (
+                i + 1,
+                history::when(t.time, now, &zone),
+                t.profile.as_str(),
+                history::one_line(&t.text, HISTORY_TEXT_CHARS),
+            )
+        })
+        .collect();
+    let number_width = rows.len().to_string().len();
+    let time_width = rows.iter().map(|r| r.1.chars().count()).max().unwrap_or(0);
+    let profile_width = rows.iter().map(|r| r.2.chars().count()).max().unwrap_or(0);
+    for (number, time, profile, text) in &rows {
+        println!("{number:>number_width$}  {time:<time_width$}  {profile:<profile_width$}  {text}");
+    }
+    println!(
+        "\n`diktat last N` delivers transcript N again (`--print` prints it, `--copy` copies it)."
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+/// A transcript as `diktat history --json` lists it: numbered as
+/// `diktat last N` takes them, with the time in RFC 3339 (UTC).
+#[derive(serde::Serialize)]
+struct Listed<'a> {
+    number: usize,
+    time: String,
+    profile: &'a str,
+    text: &'a str,
+}
+
+fn history_json(entries: &[Transcript]) -> Vec<Listed<'_>> {
+    entries
+        .iter()
+        .enumerate()
+        .map(|(i, t)| Listed {
+            number: i + 1,
+            time: jiff::Timestamp::from_second(t.time)
+                .map(|time| time.to_string())
+                .unwrap_or_default(),
+            profile: &t.profile,
+            text: &t.text,
+        })
+        .collect()
+}
+
 fn on_path(program: &str) -> bool {
     std::env::var_os("PATH")
         .map(|paths| std::env::split_paths(&paths).any(|dir| dir.join(program).is_file()))
@@ -438,10 +548,22 @@ fn check(cli: &Cli) -> Result<ExitCode> {
             resolved.status_file.display()
         ),
     }
-    match (resolved.config.output.keep_last, &resolved.last_file) {
-        (false, _) => println!("last transcript: not kept"),
-        (true, Some(file)) => println!("last transcript: kept in {}", file.display()),
-        (true, None) => println!("last transcript: kept in memory (XDG_RUNTIME_DIR is not set)"),
+    let output = &resolved.config.output;
+    if output.keep_last {
+        let history = &output.history;
+        let earlier = match (history.keep, history.max_age_hours) {
+            (0, _) => "no transcript before it".to_string(),
+            (n, None) => format!("up to {n} before it"),
+            (n, Some(1)) => format!("up to {n} before it from the last hour"),
+            (n, Some(hours)) => format!("up to {n} before it from the last {hours} hours"),
+        };
+        let place = match &resolved.history_file {
+            Some(file) => format!("in {}", file.display()),
+            None => "in memory (XDG_RUNTIME_DIR is not set)".to_string(),
+        };
+        println!("transcripts kept: the last one and {earlier}, {place}");
+    } else {
+        println!("transcripts kept: none (output.keep_last: false)");
     }
     check_notifications(&resolved.config.notifications, &mut warnings);
     check_microphone(resolved.config.audio.input_device.as_deref(), &mut warnings);
