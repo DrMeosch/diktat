@@ -51,8 +51,8 @@ pub struct History {
 
 impl History {
     /// Kept in `file` (and memory) when `keep_last`; what a daemon before
-    /// this one kept there is read back, as of `now`. Not kept: an existing
-    /// file is removed.
+    /// this one kept alone (`last`) is removed, not read. Not kept: an existing
+    /// file is removed. Entries are pruned as of `now`.
     pub fn open(keep_last: bool, config: HistoryConfig, file: Option<&Path>, now: i64) -> History {
         let mut history = History {
             keep_last,
@@ -70,28 +70,16 @@ impl History {
             }
             return history;
         };
-        // The file of a version that kept the last transcript alone.
-        let legacy = file.with_file_name("last");
+        // The file of a version that kept the last transcript alone: gone,
+        // not read.
+        remove(&file.with_file_name("last"));
         if !keep_last {
             remove(file);
-            remove(&legacy);
             return history;
         }
         history.file = Some(file.to_path_buf());
-        match read(file) {
-            Some(entries) => {
-                history.entries = entries;
-                remove(&legacy);
-            }
-            None => {
-                if let Some(mut last) = read_legacy(&legacy) {
-                    // It does not say when it was delivered: as good as now.
-                    last.time = now;
-                    history.entries.push(last);
-                    history.write();
-                    remove(&legacy);
-                }
-            }
+        if let Some(entries) = read(file) {
+            history.entries = entries;
         }
         history.prune(now);
         history
@@ -237,18 +225,6 @@ fn read(file: &Path) -> Option<Vec<Transcript>> {
             remove(file);
             None
         }
-    }
-}
-
-/// The transcript in the file of a version that kept the last one alone.
-fn read_legacy(file: &Path) -> Option<Transcript> {
-    let bytes = std::fs::read(file).ok()?;
-    match serde_json::from_slice::<Transcript>(&bytes) {
-        Ok(t) if !t.text.is_empty() => {
-            log::debug!("read the last transcript back from {}", file.display());
-            Some(t)
-        }
-        _ => None,
     }
 }
 
@@ -512,22 +488,14 @@ mod tests {
     }
 
     #[test]
-    fn the_last_transcript_of_an_earlier_version_is_taken_over() {
+    fn the_last_transcript_of_an_earlier_version_is_removed_not_kept() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("history");
         let legacy = dir.path().join("last");
         std::fs::write(&legacy, r#"{"profile":"notes","text":"from before"}"#).unwrap();
         let history = History::open(true, config(5, Some(1)), Some(&file), NOW);
-        let expected = Transcript {
-            time: NOW,
-            profile: "notes".into(),
-            text: "from before".into(),
-        };
-        assert_eq!(history.entries(), std::slice::from_ref(&expected));
-        assert!(!legacy.exists(), "one file holds it now");
-        assert_eq!(mode(&file), 0o600);
-        let history = History::open(true, config(5, Some(1)), Some(&file), NOW + 1);
-        assert_eq!(history.entries(), [expected]);
+        assert!(history.entries().is_empty());
+        assert!(!legacy.exists());
     }
 
     #[test]

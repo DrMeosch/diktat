@@ -379,11 +379,6 @@ fn status(cli: &Cli, json: bool) -> Result<ExitCode> {
             other => other,
         }
     );
-    match status.history {
-        Some(0) | None => {}
-        Some(1) => println!("history:    1 transcript (`diktat history` lists it)"),
-        Some(n) => println!("history:    {n} transcripts (`diktat history` lists them)"),
-    }
     match &status.microphone {
         None => println!("microphone: no recording yet"),
         Some(m) => match &m.fallback_for {

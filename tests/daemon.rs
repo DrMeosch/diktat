@@ -255,13 +255,8 @@ fn keep_history(runtime: &Path, entries: &[(i64, &str, &str)]) -> PathBuf {
     file
 }
 
-fn mode(path: &Path) -> u32 {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
-}
-
 #[test]
-fn the_last_transcript_of_an_earlier_version_is_found_again_after_a_restart() {
+fn the_last_transcript_of_an_earlier_version_is_removed_at_start() {
     let dir = tempfile::tempdir().unwrap();
     let runtime = dir.path().join("run");
     let legacy = keep_last_transcript(&runtime, "Words from before the restart.");
@@ -272,18 +267,11 @@ fn the_last_transcript_of_an_earlier_version_is_found_again_after_a_restart() {
         "",
         Some(&runtime),
     );
-    assert_eq!(status(&d.socket)["last_transcript"], "kept");
-    // A dry run prints what it would deliver; --print always prints.
-    for args in [&["last"][..], &["last", "--print"], &["last", "--copy"]] {
-        let o = ctl(&d.socket, args);
-        assert!(o.status.success(), "{args:?}: {}", text(&o.stderr));
-        assert_eq!(text(&o.stdout), "Words from before the restart.\n");
-    }
-    let o = ctl(&d.socket, &["status"]);
-    assert!(text(&o.stdout).contains("last:"), "{}", text(&o.stdout));
-    // It is the history's now.
     assert!(!legacy.exists());
-    assert_eq!(mode(&runtime.join("diktat/history")), 0o600);
+    assert_eq!(status(&d.socket)["last_transcript"], "none");
+    let o = ctl(&d.socket, &["last", "--print"]);
+    assert!(!o.status.success());
+    assert!(!text(&o.stderr).contains("Words from before"));
 }
 
 #[test]
@@ -353,10 +341,6 @@ fn the_history_is_listed_and_delivered_again_after_a_restart() {
         "{shown}"
     );
     assert!(shown.contains("diktat last N"), "{shown}");
-    assert!(
-        text(&ctl(&d.socket, &["status"]).stdout).contains("history:    3 transcripts"),
-        "the status counts them"
-    );
 
     // Delivered again as `diktat last` delivers the last one: a dry run
     // prints it.

@@ -127,10 +127,6 @@ pub struct Status {
     /// `off` (never the text).
     #[serde(default)]
     pub last_transcript: String,
-    /// How many transcripts `diktat history` lists, the last one included;
-    /// `None` when none are kept (`output.keep_last: false`).
-    #[serde(default)]
-    pub history: Option<usize>,
     /// The microphone of the latest recording; `None` before the first.
     #[serde(default)]
     pub microphone: Option<MicrophoneStatus>,
@@ -366,7 +362,6 @@ mod tests {
             completed: 5,
             failed: 1,
             last_transcript: "kept".into(),
-            history: Some(3),
             microphone: Some(MicrophoneStatus {
                 name: "Default Audio Device".into(),
                 fallback_for: Some("USB Headset".into()),

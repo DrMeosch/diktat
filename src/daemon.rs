@@ -1159,7 +1159,6 @@ impl<M: Microphone> Daemon<M> {
                 None => "none",
             }
             .to_string(),
-            history: self.history.is_kept().then(|| self.history.entries().len()),
             microphone: self.microphone.as_ref().map(|m| MicrophoneStatus {
                 name: m.name.clone(),
                 fallback_for: m.fallback_for.clone(),
@@ -3222,7 +3221,6 @@ profiles:
         let r = ask(&mut t.daemon, earlier(2, LastDelivery::Print));
         assert!(!r.ok && r.message.contains("keep_last"), "{r:?}");
         assert_eq!(t.daemon.status().last_transcript, "off");
-        assert_eq!(t.daemon.status().history, None);
         let r = ask(&mut t.daemon, Request::History);
         assert!(!r.ok && r.message.contains("keep_last"), "{r:?}");
         assert_eq!(r.history, None);
@@ -3263,7 +3261,6 @@ profiles:
     fn the_history_lists_what_became_the_last_transcript_newest_first() {
         let mut t = rig(LAST_CONFIG);
         assert_eq!(listed(&mut t), Vec::<String>::new());
-        assert_eq!(t.daemon.status().history, Some(0));
         t.daemon
             .report(delivered_from(1, "alpha", text("first words")));
         t.daemon.report(delivered_from(
@@ -3295,7 +3292,6 @@ profiles:
         // The newest is the last transcript.
         let r = ask(&mut t.daemon, last(LastDelivery::Print));
         assert_eq!(r, Response::print(entries[0].text.clone()));
-        assert_eq!(t.daemon.status().history, Some(3));
         // The status never shows the texts.
         let status = serde_json::to_string(&t.daemon.status()).unwrap();
         assert!(!status.contains("words"), "{status}");
