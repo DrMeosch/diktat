@@ -216,8 +216,8 @@ fn control_commands_are_answered() {
     assert_eq!(status(&d.socket)["state"], "idle");
 }
 
-/// The last transcript as a daemon before keeps it in the runtime directory.
-fn keep_last_transcript(runtime: &Path, text: &str) -> PathBuf {
+/// The private directory of diktat in the runtime directory `runtime`.
+fn private_dir(runtime: &Path) -> PathBuf {
     use std::os::unix::fs::DirBuilderExt;
     let dir = runtime.join("diktat");
     std::fs::DirBuilder::new()
@@ -225,17 +225,46 @@ fn keep_last_transcript(runtime: &Path, text: &str) -> PathBuf {
         .mode(0o700)
         .create(&dir)
         .unwrap();
-    let file = dir.join("last");
+    dir
+}
+
+/// The last transcript as a version before the history kept it in the
+/// runtime directory.
+fn keep_last_transcript(runtime: &Path, text: &str) -> PathBuf {
+    let file = private_dir(runtime).join("last");
     let json = serde_json::json!({"profile": "beta", "text": text});
     std::fs::write(&file, json.to_string()).unwrap();
     file
 }
 
+/// The transcripts as a daemon before keeps them in the runtime directory:
+/// (seconds ago, profile, text), newest first.
+fn keep_history(runtime: &Path, entries: &[(i64, &str, &str)]) -> PathBuf {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let file = private_dir(runtime).join("history");
+    let json: Vec<_> = entries
+        .iter()
+        .map(|(ago, profile, text)| {
+            serde_json::json!({"time": now - ago, "profile": profile, "text": text})
+        })
+        .collect();
+    std::fs::write(&file, serde_json::to_string(&json).unwrap()).unwrap();
+    file
+}
+
+fn mode(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
 #[test]
-fn the_last_transcript_is_found_again_after_a_restart() {
+fn the_last_transcript_of_an_earlier_version_is_found_again_after_a_restart() {
     let dir = tempfile::tempdir().unwrap();
     let runtime = dir.path().join("run");
-    keep_last_transcript(&runtime, "Words from before the restart.");
+    let legacy = keep_last_transcript(&runtime, "Words from before the restart.");
     let d = start_env(
         dir,
         "  auto_download: false
@@ -252,6 +281,132 @@ fn the_last_transcript_is_found_again_after_a_restart() {
     }
     let o = ctl(&d.socket, &["status"]);
     assert!(text(&o.stdout).contains("last:"), "{}", text(&o.stdout));
+    // It is the history's now.
+    assert!(!legacy.exists());
+    assert_eq!(mode(&runtime.join("diktat/history")), 0o600);
+}
+
+#[test]
+fn the_history_is_listed_and_delivered_again_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = dir.path().join("run");
+    let long = "A long dictation, with a line break\nand much more to say than one line of a list can show.";
+    let file = keep_history(
+        &runtime,
+        &[
+            (60, "beta", "The last words."),
+            (120, "alpha", long),
+            (180, "beta", "The oldest words."),
+        ],
+    );
+    let d = start_env(dir, "  auto_download: false\n", "", Some(&runtime));
+
+    let o = ctl(&d.socket, &["history", "--json"]);
+    assert!(o.status.success(), "{}", text(&o.stderr));
+    let keys: Vec<_> = ["number", "time", "profile", "text"]
+        .iter()
+        .map(|key| text(&o.stdout).find(&format!("\"{key}\"")).unwrap())
+        .collect();
+    assert!(
+        keys.is_sorted(),
+        "in the order of the list: {}",
+        text(&o.stdout)
+    );
+    let listed: serde_json::Value = serde_json::from_slice(&o.stdout).expect("JSON");
+    let listed = listed.as_array().unwrap();
+    assert_eq!(listed.len(), 3);
+    for (i, (profile, words)) in [
+        ("beta", "The last words."),
+        ("alpha", long),
+        ("beta", "The oldest words."),
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert_eq!(listed[i]["number"], i + 1);
+        assert_eq!(listed[i]["profile"], *profile);
+        assert_eq!(listed[i]["text"], *words, "the whole text");
+        let time = listed[i]["time"].as_str().unwrap();
+        assert!(time.ends_with('Z') && time.len() == 20, "RFC 3339: {time}");
+    }
+
+    // For people: numbered, one short line each.
+    let o = ctl(&d.socket, &["history"]);
+    assert!(o.status.success(), "{}", text(&o.stderr));
+    let shown = text(&o.stdout);
+    let lines: Vec<_> = shown.lines().collect();
+    assert!(
+        lines[0].starts_with("1  ") && lines[0].ends_with("beta   The last words."),
+        "{shown}"
+    );
+    assert!(
+        lines[1].starts_with("2  ")
+            && lines[1].contains("alpha  A long dictation, with a line break and much"),
+        "{shown}"
+    );
+    assert!(
+        lines[1].ends_with('…') && !lines[1].contains("show"),
+        "{shown}"
+    );
+    assert!(
+        lines[2].starts_with("3  ") && lines[2].ends_with("The oldest words."),
+        "{shown}"
+    );
+    assert!(shown.contains("diktat last N"), "{shown}");
+    assert!(
+        text(&ctl(&d.socket, &["status"]).stdout).contains("history:    3 transcripts"),
+        "the status counts them"
+    );
+
+    // Delivered again as `diktat last` delivers the last one: a dry run
+    // prints it.
+    for (args, expected) in [
+        (&["last", "2"][..], long),
+        (&["last", "3", "--print"], "The oldest words."),
+        (&["last", "1", "--copy"], "The last words."),
+    ] {
+        let o = ctl(&d.socket, args);
+        assert!(o.status.success(), "{args:?}: {}", text(&o.stderr));
+        assert_eq!(text(&o.stdout), format!("{expected}\n"), "{args:?}");
+    }
+    let o = ctl(&d.socket, &["last", "4"]);
+    assert!(!o.status.success());
+    assert!(
+        text(&o.stderr).contains("no transcript 4"),
+        "{}",
+        text(&o.stderr)
+    );
+
+    let o = ctl(&d.socket, &["history", "clear"]);
+    assert!(o.status.success(), "{}", text(&o.stderr));
+    assert_eq!(text(&o.stdout), "forgot 3 transcripts\n");
+    assert!(!file.exists(), "nothing is kept any more");
+    let o = ctl(&d.socket, &["history", "--json"]);
+    assert_eq!(text(&o.stdout).trim(), "[]");
+    let o = ctl(&d.socket, &["history"]);
+    assert!(o.status.success());
+    assert!(
+        text(&o.stdout).contains("no transcript is kept yet"),
+        "{}",
+        text(&o.stdout)
+    );
+    let o = ctl(&d.socket, &["last"]);
+    assert!(!o.status.success());
+}
+
+#[test]
+fn a_history_file_that_holds_no_transcripts_does_not_stop_the_daemon() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = dir.path().join("run");
+    let file = private_dir(&runtime).join("history");
+    std::fs::write(&file, "[{\"time\": 1, \"profile\": \"beta\", \"te").unwrap();
+    let d = start_env(dir, "  auto_download: false\n", "", Some(&runtime));
+    assert_eq!(status(&d.socket)["last_transcript"], "none");
+    let o = ctl(&d.socket, &["history", "--json"]);
+    assert_eq!(text(&o.stdout).trim(), "[]");
+    assert!(!file.exists(), "dropped, so it is reported once");
+    let log = stop_and_read_log(d);
+    assert_eq!(log.matches("holds no transcripts").count(), 1, "{log}");
 }
 
 #[test]
@@ -269,6 +424,7 @@ fn without_a_last_transcript_or_with_keeping_off_last_says_so() {
     let dir = tempfile::tempdir().unwrap();
     let runtime = dir.path().join("run");
     let file = keep_last_transcript(&runtime, "Secret words.");
+    let history = keep_history(&runtime, &[(60, "beta", "More secret words.")]);
     let d = start_env(
         dir,
         "  auto_download: false\n",
@@ -278,9 +434,12 @@ fn without_a_last_transcript_or_with_keeping_off_last_says_so() {
     // Answered by the main loop, which runs once the daemon has started.
     assert_eq!(status(&d.socket)["last_transcript"], "off");
     assert!(!file.exists(), "the transcript kept before is removed");
-    let o = ctl(&d.socket, &["last", "--print"]);
-    assert!(!o.status.success());
-    assert!(text(&o.stderr).contains("keep_last"), "{}", text(&o.stderr));
+    assert!(!history.exists(), "the transcripts kept before are removed");
+    for args in [&["last", "--print"][..], &["last", "2"], &["history"]] {
+        let o = ctl(&d.socket, args);
+        assert!(!o.status.success(), "{args:?}");
+        assert!(text(&o.stderr).contains("keep_last"), "{}", text(&o.stderr));
+    }
 }
 
 #[test]

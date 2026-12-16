@@ -1,4 +1,4 @@
-//! Control socket: lets `diktat toggle|start|stop|cancel|status|last` (and
+//! Control socket: lets `diktat toggle|start|stop|cancel|status|last|history` (and
 //! therefore scripts, window-manager bindings or foot pedals) drive a running
 //! daemon. One JSON request line, one JSON response line.
 
@@ -12,6 +12,8 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::history::Transcript;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Request {
@@ -24,11 +26,19 @@ pub enum Request {
     Stop,
     Cancel,
     Status,
-    /// Deliver the last transcript again.
+    /// Deliver the last transcript again, or an earlier one.
     Last {
         #[serde(default)]
         how: LastDelivery,
+        /// Which transcript, as `diktat history` numbers them: 1 (the
+        /// default) is the last one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        number: Option<u32>,
     },
+    /// The transcripts kept, newest first.
+    History,
+    /// Forget every transcript kept.
+    ClearHistory,
 }
 
 impl Request {
@@ -65,6 +75,9 @@ pub struct Response {
     /// Text for the client to print on its stdout instead of the message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// The transcripts kept, newest first, for `diktat history`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<Vec<Transcript>>,
 }
 
 impl Response {
@@ -74,6 +87,7 @@ impl Response {
             message: message.into(),
             status: None,
             text: None,
+            history: None,
         }
     }
 
@@ -83,6 +97,7 @@ impl Response {
             message: message.into(),
             status: None,
             text: None,
+            history: None,
         }
     }
 
@@ -112,6 +127,10 @@ pub struct Status {
     /// `off` (never the text).
     #[serde(default)]
     pub last_transcript: String,
+    /// How many transcripts `diktat history` lists, the last one included;
+    /// `None` when none are kept (`output.keep_last: false`).
+    #[serde(default)]
+    pub history: Option<usize>,
     /// The microphone of the latest recording; `None` before the first.
     #[serde(default)]
     pub microphone: Option<MicrophoneStatus>,
@@ -141,8 +160,9 @@ pub type ControlMessage = (Request, Sender<Response>);
 /// Longest request line the daemon reads; real requests are far shorter.
 const MAX_REQUEST_BYTES: u64 = 64 * 1024;
 
-/// Longest answer the client reads; a status of many profiles is a few KB.
-const MAX_RESPONSE_BYTES: u64 = 1 << 20;
+/// Longest answer the client reads; a status of many profiles is a few KB,
+/// a history of long dictations a few MB.
+const MAX_RESPONSE_BYTES: u64 = 16 << 20;
 
 /// Bind the socket. Fails when another daemon is already listening on it, or
 /// when the path holds something that is not a socket. The socket is only
@@ -304,13 +324,18 @@ mod tests {
             Request::Status,
             Request::Last {
                 how: LastDelivery::Output,
+                number: None,
             },
             Request::Last {
                 how: LastDelivery::Print,
+                number: Some(3),
             },
             Request::Last {
                 how: LastDelivery::Copy,
+                number: Some(1),
             },
+            Request::History,
+            Request::ClearHistory,
         ];
         for request in requests {
             let line = serde_json::to_string(&request).unwrap();
@@ -341,6 +366,7 @@ mod tests {
             completed: 5,
             failed: 1,
             last_transcript: "kept".into(),
+            history: Some(3),
             microphone: Some(MicrophoneStatus {
                 name: "Default Audio Device".into(),
                 fallback_for: Some("USB Headset".into()),
@@ -351,6 +377,7 @@ mod tests {
             message: "recording".into(),
             status: Some(status.clone()),
             text: None,
+            history: None,
         };
         let line = serde_json::to_string(&full).unwrap();
         let back: Response = serde_json::from_str(&line).unwrap();
@@ -363,6 +390,23 @@ mod tests {
         let back: Response = serde_json::from_str(&line).unwrap();
         assert_eq!(back, print);
         assert!(back.ok);
+
+        // The transcripts kept, with their line breaks.
+        let history = Response {
+            history: Some(vec![Transcript {
+                time: 1_800_000_000,
+                profile: "notes".into(),
+                text: "line one\nline two".into(),
+            }]),
+            ..Response::ok("")
+        };
+        let line = serde_json::to_string(&history).unwrap();
+        assert!(!line.contains('\n'), "one response, one line: {line}");
+        let back: Response = serde_json::from_str(&line).unwrap();
+        assert_eq!(back, history);
+        // A daemon that sends no history field is understood.
+        let back: Response = serde_json::from_str(r#"{"ok":true,"message":""}"#).unwrap();
+        assert_eq!(back.history, None);
     }
 
     #[test]
@@ -404,6 +448,7 @@ mod tests {
         });
         let last = Request::Last {
             how: LastDelivery::Output,
+            number: Some(2),
         };
         assert!(last.answer_within() > Request::Status.answer_within());
         assert_eq!(send(&path, &last).unwrap(), Response::ok("done"));
@@ -463,14 +508,27 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<Request>(r#"{"cmd":"last"}"#).unwrap(),
             Request::Last {
-                how: LastDelivery::Output
+                how: LastDelivery::Output,
+                number: None,
             }
         );
+        // The last transcript is asked for as before.
         let json = serde_json::to_string(&Request::Last {
             how: LastDelivery::Copy,
+            number: None,
         })
         .unwrap();
         assert_eq!(json, r#"{"cmd":"last","how":"copy"}"#);
+        let json = serde_json::to_string(&Request::Last {
+            how: LastDelivery::Print,
+            number: Some(2),
+        })
+        .unwrap();
+        assert_eq!(json, r#"{"cmd":"last","how":"print","number":2}"#);
+        assert_eq!(
+            serde_json::to_string(&Request::ClearHistory).unwrap(),
+            r#"{"cmd":"clear_history"}"#
+        );
         assert!(serde_json::from_str::<Request>(r#"{"cmd":"explode"}"#).is_err());
     }
 
@@ -493,9 +551,11 @@ mod tests {
                             ..Status::default()
                         }),
                         text: None,
+                        history: None,
                     },
                     Request::Last {
                         how: LastDelivery::Print,
+                        ..
                     } => Response::print("the last words"),
                     Request::Toggle { profile } => {
                         Response::ok(format!("toggled {}", profile.unwrap_or_default()))
@@ -518,6 +578,7 @@ mod tests {
         assert_eq!(r.status.unwrap().state, "idle");
         let last = Request::Last {
             how: LastDelivery::Print,
+            number: None,
         };
         let r = send(&path, &last).unwrap();
         assert_eq!(r, Response::print("the last words"));
