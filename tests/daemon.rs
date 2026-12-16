@@ -267,11 +267,15 @@ fn the_last_transcript_of_an_earlier_version_is_removed_at_start() {
         "",
         Some(&runtime),
     );
-    assert!(!legacy.exists());
     assert_eq!(status(&d.socket)["last_transcript"], "none");
+    assert!(!legacy.exists());
     let o = ctl(&d.socket, &["last", "--print"]);
     assert!(!o.status.success());
-    assert!(!text(&o.stderr).contains("Words from before"));
+    assert!(
+        text(&o.stderr).contains("no transcript is kept yet"),
+        "{}",
+        text(&o.stderr)
+    );
 }
 
 #[test]
