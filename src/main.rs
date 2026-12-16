@@ -561,19 +561,11 @@ fn check_notifications(config: &NotificationsConfig, warnings: &mut Vec<String>)
 /// Show whether the sound output is muted while recording, with which tool,
 /// and warn when no tool can mute it.
 fn check_mute_output(resolved: &Resolved, warnings: &mut Vec<String>) {
-    if resolved.mute_marker.exists() {
-        warnings.push(format!(
-            "{} names a sound output that a recording muted: unless a recording goes on, \
-             a daemon that did not stop cleanly left it muted, and the next start of the \
-             daemon unmutes it",
-            resolved.mute_marker.display()
-        ));
-    }
     if !resolved.config.audio.mute_output {
         println!("mute output while recording: off");
         return;
     }
-    match mute::find_default_sink(&mut mute::SystemRunner::default(), None) {
+    match mute::find_default_sink(&mut mute::SystemRunner::default()) {
         Ok((sink, _)) => println!(
             "mute output while recording: {} with {}",
             sink.name,

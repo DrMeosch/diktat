@@ -372,14 +372,10 @@ impl Tool {
 }
 
 /// The default sink and whether it is muted, read by the first tool that
-/// can: `first`, if given, then the others in [`Tool::ALL`] order. The error
-/// says why each one could not.
-pub fn find_default_sink(runner: &mut dyn Runner, first: Option<Tool>) -> Result<(Sink, bool)> {
-    let order = first
-        .into_iter()
-        .chain(Tool::ALL.into_iter().filter(|t| Some(*t) != first));
+/// can, in [`Tool::ALL`] order. The error says why each one could not.
+pub fn find_default_sink(runner: &mut dyn Runner) -> Result<(Sink, bool)> {
     let mut reasons = Vec::new();
-    for tool in order {
+    for tool in Tool::ALL {
         match tool.default_sink(runner) {
             Ok(found) => return Ok(found),
             Err(e) => {
@@ -414,8 +410,6 @@ pub struct Muter<R> {
     /// Names the sink while a recording holds it muted.
     marker: Option<PathBuf>,
     notifier: Notifier,
-    /// The tool that worked last; it is tried first.
-    tool: Option<Tool>,
     /// The sink a recording muted, until it is restored.
     held: Option<Sink>,
     /// The latest recording that ended. A mute for it or an earlier one
@@ -433,7 +427,6 @@ impl<R: Runner> Muter<R> {
             runner,
             marker,
             notifier,
-            tool: None,
             held: None,
             ended: 0,
             mute_failing: false,
@@ -485,12 +478,10 @@ impl<R: Runner> Muter<R> {
                 return;
             }
         }
-        let tool = self.tool;
-        let (sink, muted) = match find_default_sink(&mut self.runner, tool) {
+        let (sink, muted) = match find_default_sink(&mut self.runner) {
             Ok(found) => found,
             Err(e) => return self.mute_failed(&e),
         };
-        self.tool = Some(sink.tool);
         if muted {
             log::debug!("the sound output {sink} is muted already; leaving it so");
             return self.mute_works();
@@ -960,7 +951,7 @@ mod tests {
     }
 
     #[test]
-    fn the_tools_are_tried_in_order_and_the_one_that_works_is_kept() {
+    fn the_tools_are_tried_in_order() {
         let cases = [
             (vec![Tool::Pactl, Tool::Amixer], "pactl set-sink-mute"),
             (vec![Tool::Amixer], "amixer -q set Master"),
@@ -978,10 +969,6 @@ mod tests {
             assert_eq!(server.switches().len(), 2, "{:?}", server.calls);
             assert!(server.switches().iter().all(|c| c.starts_with(switch)));
             drop(server);
-            // The next recording starts with the tool that worked.
-            t.runner.server().calls.clear();
-            t.muter.mute(2);
-            assert!(t.runner.server().calls[0].starts_with(switch.split(' ').next().unwrap()));
         }
 
         // wpctl is installed but cannot reach the server: pactl does it.

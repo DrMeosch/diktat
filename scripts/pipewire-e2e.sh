@@ -638,9 +638,9 @@ sink_unmuted() { wpctl get-volume @DEFAULT_AUDIO_SINK@ | grep -Ex 'Volume: [0-9.
 marker=$XDG_RUNTIME_DIR/diktat/muted
 
 # What reaches diktat_out, the default sink, as it is heard: after its mute.
-capturing() { [ -n "$(pactl list short source-outputs)" ]; }
+capturing() { pw-cli ls Node | grep -F 'node.name = "diktat-e2e-capture"' >/dev/null; }
 start_capture() {
-    pw-record --target diktat_out -P '{ stream.capture.sink=true }' \
+    pw-record --target diktat_out -P '{ stream.capture.sink=true node.name=diktat-e2e-capture }' \
         --channels 1 --rate 48000 --format s16 "$1" >>"$work/pw-record.log" 2>&1 &
     capture_pid=$!
     await capturing || { fail "pw-record did not start"; exit 1; }
@@ -783,12 +783,6 @@ if sink_muted && [ -e "$marker" ]; then
     pass "a killed daemon leaves the sound output muted, and names it"
 else
     fail "a killed daemon did not leave the marker of the muted sound output"
-fi
-run "$bin" check >"$work/check-marker.txt" 2>&1 || true
-if grep -F "warning: $marker names a sound output that a recording muted" "$work/check-marker.txt" >/dev/null; then
-    pass "check warned about the sound output a killed daemon left muted"
-else
-    fail "check did not warn about the sound output a killed daemon left muted"
 fi
 start_daemon
 if await sink_unmuted && [ ! -e "$marker" ]; then
