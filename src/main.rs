@@ -18,6 +18,7 @@ use diktat::daemon::{self, RunOptions};
 use diktat::engine::{self, CustomWordsUse, Engine};
 use diktat::filter;
 use diktat::llm::HttpLlm;
+use diktat::mute;
 use diktat::notify::{SessionBus, SESSION_BUS_HINT};
 use diktat::pipeline::{CancelFlag, Job, Outcome, Pipeline, PipelineSettings, SaveAudio, TextSink};
 use diktat::EXAMPLE_CONFIG;
@@ -434,6 +435,7 @@ fn check(cli: &Cli) -> Result<ExitCode> {
     }
     check_notifications(&resolved.config.notifications, &mut warnings);
     check_microphone(resolved.config.audio.input_device.as_deref(), &mut warnings);
+    check_mute_output(&resolved, &mut warnings);
     for p in &resolved.profiles {
         if let Some(host) = p.post_process.as_ref().and_then(|pp| pp.remote_host()) {
             println!("profile {} sends transcripts to {host}", p.name);
@@ -551,6 +553,37 @@ fn check_notifications(config: &NotificationsConfig, warnings: &mut Vec<String>)
             warnings.push(format!(
                 "desktop notifications cannot be shown: {e:#}. Errors are still logged. \
                  {SESSION_BUS_HINT}"
+            ));
+        }
+    }
+}
+
+/// Show whether the sound output is muted while recording, with which tool,
+/// and warn when no tool can mute it.
+fn check_mute_output(resolved: &Resolved, warnings: &mut Vec<String>) {
+    if resolved.mute_marker.exists() {
+        warnings.push(format!(
+            "{} names a sound output that a recording muted: unless a recording goes on, \
+             a daemon that did not stop cleanly left it muted, and the next start of the \
+             daemon unmutes it",
+            resolved.mute_marker.display()
+        ));
+    }
+    if !resolved.config.audio.mute_output {
+        println!("mute output while recording: off");
+        return;
+    }
+    match mute::find_default_sink(&mut mute::SystemRunner::default(), None) {
+        Ok((sink, _)) => println!(
+            "mute output while recording: {} with {}",
+            sink.name,
+            sink.tool.program()
+        ),
+        Err(e) => {
+            println!("mute output while recording: on, but no tool can mute it");
+            warnings.push(format!(
+                "audio.mute_output: the sound output cannot be muted: {e:#}; dictation \
+                 works without muting it"
             ));
         }
     }

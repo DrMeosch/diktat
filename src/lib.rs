@@ -20,6 +20,7 @@ pub mod hotkey;
 pub mod last;
 pub mod live;
 pub mod llm;
+pub mod mute;
 pub mod notify;
 pub mod output;
 pub mod pipeline;

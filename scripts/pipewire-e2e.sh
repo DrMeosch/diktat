@@ -11,8 +11,11 @@
 # switch and volume of the default source as wpctl sets them, the ALSA JACK
 # plugin that `diktat devices` loads, `diktat record`, `diktat check`,
 # dictation through the daemon with the external-script output, the answer
-# of `diktat start` when the recording cannot start, and the desktop
-# notifications on the session bus.
+# of `diktat start` when the recording cannot start, the desktop
+# notifications on the session bus, and the sound output muted while
+# recording (`audio.mute_output`) as wpctl reports it and as it sounds: the
+# tones diktat plays and a tone played during the recording are captured
+# from the default sink with pw-record.
 #
 # What is simulated: the microphone is a PipeWire source that records what is
 # played into a null sink, and tests/fixtures/jfk.wav is played into it in
@@ -22,7 +25,7 @@
 # session bus that writes down what it is asked to show.
 #
 # Needs: pipewire, wireplumber, pipewire-pulse, pipewire-alsa, wpctl,
-# pulseaudio-utils (pactl, paplay), dbus-daemon, the ALSA PulseAudio and JACK
+# pw-record (pipewire-bin), pulseaudio-utils (pactl, paplay), dbus-daemon, the ALSA PulseAudio and JACK
 # plugins (libasound2-plugins on Debian/Ubuntu), libjack (libjack-jackd2-0),
 # python3 with PyGObject (python3-gi) and network access to Hugging Face. Everything the test writes stays
 # in one temporary directory, which is also HOME for the run.
@@ -42,7 +45,7 @@ model=${DIKTAT_E2E_MODEL:-whisper-tiny}
 mic="Default Audio Device" # what cpal calls the ALSA default device
 
 [ -x "$bin" ] || { echo "no diktat binary at $bin (build it with: cargo build --release)" >&2; exit 2; }
-for tool in pipewire wireplumber pipewire-pulse wpctl pactl paplay dbus-daemon python3; do
+for tool in pipewire wireplumber pipewire-pulse wpctl pw-record pactl paplay dbus-daemon python3; do
     command -v "$tool" >/dev/null || { echo "missing tool: $tool" >&2; exit 2; }
 done
 # Without them `diktat devices` has no JACK messages to keep off the terminal.
@@ -70,14 +73,17 @@ export XDG_RUNTIME_DIR=$work/run
 # JOURNAL_STREAM: under systemd diktat leaves timestamps to journald; here they belong in the log.
 unset DISPLAY WAYLAND_DISPLAY PULSE_SERVER PIPEWIRE_REMOTE JOURNAL_STREAM DBUS_SESSION_BUS_ADDRESS
 out=$work/typed.tsv
-rm -rf "$HOME" "$XDG_RUNTIME_DIR" "$out"
+daemon_log=$work/daemon.log
+notified=$work/notifications.jsonl
+# With DIKTAT_E2E_DIR a rerun starts afresh too.
+rm -rf "$HOME" "$XDG_RUNTIME_DIR" "$out" "$daemon_log" "$work/daemon.out" "$notified"
 mkdir -p "$XDG_CONFIG_HOME/diktat" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_RUNTIME_DIR"
 chmod 700 "$XDG_RUNTIME_DIR"
 
-daemon_log=$work/daemon.log
 daemon_pid=
 dbus_pid=
 notifications_pid=
+capture_pid=
 server_pids=()
 failures=0
 
@@ -93,7 +99,7 @@ cleanup() {
         kill -TERM "$daemon_pid" 2>/dev/null || true
         wait "$daemon_pid" 2>/dev/null || true
     fi
-    for pid in "${server_pids[@]}" $notifications_pid; do
+    for pid in $capture_pid "${server_pids[@]}" $notifications_pid; do
         kill "$pid" 2>/dev/null || true
         wait "$pid" 2>/dev/null || true
     done
@@ -136,7 +142,6 @@ typed_lines() { [ -f "$out" ] && wc -l <"$out" || echo 0; }
 
 # The desktop's notification service: what diktat asks it to show goes to
 # $notified, one JSON object per line.
-notified=$work/notifications.jsonl
 cat >"$work/notification-service.py" <<'EOF'
 """A desktop notification service (org.freedesktop.Notifications) that
 writes down each notification instead of showing it."""
@@ -250,6 +255,19 @@ notified_count() { notifications "$1" | wc -l; }
 # Wait up to 10 s for at least $2 notifications whose summary starts with $1.
 notified_at_least() { [ "$(notified_count "$1")" -ge "$2" ]; }
 notified_awaits() { await notified_at_least "$1" "$2"; }
+
+# Start the daemon and wait until it answers.
+start_daemon() {
+    printf '$ %s\n' "$bin run --debug &"
+    "$bin" run --debug >>"$work/daemon.out" 2>>"$daemon_log" &
+    daemon_pid=$!
+    local deadline=$((SECONDS + 60))
+    until "$bin" status >/dev/null 2>&1; do
+        kill -0 "$daemon_pid" 2>/dev/null || { fail "the daemon exited during startup"; exit 1; }
+        [ "$SECONDS" -lt "$deadline" ] || { fail "the daemon did not answer within 60 s"; exit 1; }
+        sleep 0.2
+    done
+}
 
 # Wait until no recording is queued or being transcribed.
 wait_idle() {
@@ -462,15 +480,7 @@ step "daemon, started while the default source is muted"
 # ---------------------------------------------------------------------------
 run "$bin" models download
 run wpctl set-mute @DEFAULT_AUDIO_SOURCE@ 1
-printf '$ %s\n' "$bin run --debug &"
-"$bin" run --debug >"$work/daemon.out" 2>"$daemon_log" &
-daemon_pid=$!
-deadline=$((SECONDS + 60))
-until "$bin" status >/dev/null 2>&1; do
-    kill -0 "$daemon_pid" 2>/dev/null || { fail "the daemon exited during startup"; exit 1; }
-    [ "$SECONDS" -lt "$deadline" ] || { fail "the daemon did not answer within 60 s"; exit 1; }
-    sleep 0.2
-done
+start_daemon
 if grep -F "microphone \`$mic\`: the default source of PipeWire is muted; unmute it with \`wpctl set-mute @DEFAULT_AUDIO_SOURCE@ 0\`" "$daemon_log" >/dev/null; then
     pass "the daemon warned at the start that the source is muted"
 else
@@ -594,7 +604,7 @@ step "errors while the notification service is gone"
 stop_notification_service
 run wpctl set-mute @DEFAULT_AUDIO_SOURCE@ 1
 before=$SECONDS
-for attempt in 1 2 3; do
+for _ in 1 2 3; do
     run "$bin" start dictate 2>&1 || true
 done
 run wpctl set-mute @DEFAULT_AUDIO_SOURCE@ 0
@@ -616,6 +626,176 @@ else
 fi
 
 step "shutdown"
+run kill -TERM "$daemon_pid"
+wait "$daemon_pid" || fail "the daemon exited with status $?"
+daemon_pid=
+
+# ---------------------------------------------------------------------------
+step "the sound output muted while recording"
+# ---------------------------------------------------------------------------
+sink_muted() { wpctl get-volume @DEFAULT_AUDIO_SINK@ | grep -F '[MUTED]' >/dev/null; }
+sink_unmuted() { wpctl get-volume @DEFAULT_AUDIO_SINK@ | grep -Ex 'Volume: [0-9.]+' >/dev/null; }
+marker=$XDG_RUNTIME_DIR/diktat/muted
+
+# What reaches diktat_out, the default sink, as it is heard: after its mute.
+capturing() { [ -n "$(pactl list short source-outputs)" ]; }
+start_capture() {
+    pw-record --target diktat_out -P '{ stream.capture.sink=true }' \
+        --channels 1 --rate 48000 --format s16 "$1" >>"$work/pw-record.log" 2>&1 &
+    capture_pid=$!
+    await capturing || { fail "pw-record did not start"; exit 1; }
+}
+stop_capture() {
+    kill -INT "$capture_pid" 2>/dev/null || true
+    wait "$capture_pid" 2>/dev/null || true
+    capture_pid=
+}
+# The sounds in a capture, one "<start ms> <length ms>" line each: 1 ms
+# windows louder than -34 dBFS, with gaps under 50 ms closed.
+sounds() {
+    python3 - "$1" <<'EOF'
+import array, sys, wave
+with wave.open(sys.argv[1]) as w:
+    rate = w.getframerate()
+    samples = array.array("h", w.readframes(w.getnframes()))
+window = rate // 1000
+loud = [
+    max(map(abs, samples[i : i + window])) > 650
+    for i in range(0, len(samples) - window + 1, window)
+]
+sounds = []
+for ms, on in enumerate(loud):
+    if not on:
+        continue
+    if sounds and ms - (sounds[-1][0] + sounds[-1][1]) < 50:
+        sounds[-1][1] = ms + 1 - sounds[-1][0]
+    else:
+        sounds.append([ms, 1])
+for start, length in sounds:
+    print(start, length)
+EOF
+}
+# A tone of 0.6 s, played into the sink while it should be muted.
+python3 - "$work/probe.wav" <<'EOF'
+import array, math, sys, wave
+rate = 48000
+tone = array.array("h", (int(16000 * math.sin(2 * math.pi * 440 * i / rate)) for i in range(rate * 6 // 10)))
+with wave.open(sys.argv[1], "wb") as w:
+    w.setnchannels(1)
+    w.setsampwidth(2)
+    w.setframerate(rate)
+    w.writeframes(tone.tobytes())
+EOF
+
+# A recording muted until $1 (stop or cancel) ends it, captured into $2; the
+# tone played into the sink meanwhile is also played into the microphone, so
+# that the recording is not digital silence.
+muted_recording() {
+    local end=$1 capture=$2
+    start_capture "$capture"
+    run "$bin" start dictate
+    if await sink_muted; then
+        pass "$end: the sound output is muted while recording"
+    else
+        fail "$end: the sound output is not muted while recording"
+    fi
+    [ -e "$marker" ] || fail "$end: no marker names the muted sound output"
+    paplay --device=diktat_out "$work/probe.wav" &
+    local tone=$!
+    paplay --device=diktat_room "$work/probe.wav"
+    wait "$tone"
+    run "$bin" "$end" >/dev/null || true
+    if await sink_unmuted; then
+        pass "$end: the sound output is unmuted after the recording"
+    else
+        fail "$end: the sound output is still muted after the recording"
+    fi
+    [ ! -e "$marker" ] || fail "$end: the marker is left after the recording"
+    sleep 0.6 # the end tone
+    stop_capture
+    run sounds "$capture"
+}
+
+{ cat "$XDG_CONFIG_HOME/diktat/config.yml"; printf 'audio:\n  mute_output: true\n'; } >"$work/config.yml"
+mv "$work/config.yml" "$XDG_CONFIG_HOME/diktat/config.yml"
+run "$bin" check >"$work/check-mute.txt" 2>&1 || true
+cat "$work/check-mute.txt"
+if grep -Fx "mute output while recording: diktat_out with wpctl" "$work/check-mute.txt" >/dev/null; then
+    pass "check named the sound output and the tool that mutes it"
+else
+    fail "check did not name the sound output and the tool that mutes it"
+fi
+start_daemon
+run wpctl get-volume @DEFAULT_AUDIO_SINK@
+
+# The tones: 160 ms for start and stop, 140 ms for cancel. Each sound must
+# be one of them in full; the 600 ms tone played while muted must not be heard.
+muted_recording stop "$work/mute-stop.wav"
+wait_idle
+heard=$(sounds "$work/mute-stop.wav" | awk '{ printf "%s ", ($2 >= 120 && $2 <= 250) ? "tone" : $2 }')
+if [ "$heard" = "tone tone " ]; then
+    pass "stop: the start and stop tones were heard in full, the sound played while recording was not"
+else
+    fail "stop: expected the start and the stop tone in full, heard: ${heard:-nothing}"
+fi
+muted_recording cancel "$work/mute-cancel.wav"
+heard=$(sounds "$work/mute-cancel.wav" | awk '{ printf "%s ", ($2 >= 100 && $2 <= 250) ? "tone" : $2 }')
+if [ "$heard" = "tone tone " ]; then
+    pass "cancel: the start and cancel tones were heard in full, the sound played while recording was not"
+else
+    fail "cancel: expected the start and the cancel tone in full, heard: ${heard:-nothing}"
+fi
+
+step "a sound output muted before the recording"
+run wpctl set-mute @DEFAULT_AUDIO_SINK@ 1
+run "$bin" start dictate
+sleep 1 # past the start tone, when the output would be muted
+run "$bin" cancel
+sleep 1
+if sink_muted && [ ! -e "$marker" ] &&
+    grep -F "the sound output \`diktat_out\` (wpctl) is muted already; leaving it so" "$daemon_log" >/dev/null; then
+    pass "a sound output muted before the recording stays muted"
+else
+    fail "a sound output muted before the recording did not stay muted"
+fi
+run wpctl set-mute @DEFAULT_AUDIO_SINK@ 0
+
+step "the daemon stopped while recording"
+run "$bin" start dictate
+await sink_muted || fail "the sound output is not muted while recording"
+run kill -TERM "$daemon_pid"
+wait "$daemon_pid" || fail "the daemon exited with status $?"
+daemon_pid=
+if sink_unmuted && [ ! -e "$marker" ]; then
+    pass "SIGTERM while recording unmuted the sound output"
+else
+    fail "SIGTERM while recording left the sound output muted"
+fi
+
+step "the daemon killed while recording"
+start_daemon
+run "$bin" start dictate
+await sink_muted || fail "the sound output is not muted while recording"
+run kill -KILL "$daemon_pid"
+wait "$daemon_pid" 2>/dev/null || true
+daemon_pid=
+if sink_muted && [ -e "$marker" ]; then
+    pass "a killed daemon leaves the sound output muted, and names it"
+else
+    fail "a killed daemon did not leave the marker of the muted sound output"
+fi
+run "$bin" check >"$work/check-marker.txt" 2>&1 || true
+if grep -F "warning: $marker names a sound output that a recording muted" "$work/check-marker.txt" >/dev/null; then
+    pass "check warned about the sound output a killed daemon left muted"
+else
+    fail "check did not warn about the sound output a killed daemon left muted"
+fi
+start_daemon
+if await sink_unmuted && [ ! -e "$marker" ]; then
+    pass "the next start of the daemon unmuted the sound output"
+else
+    fail "the next start of the daemon did not unmute the sound output"
+fi
 run kill -TERM "$daemon_pid"
 wait "$daemon_pid" || fail "the daemon exited with status $?"
 daemon_pid=

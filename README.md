@@ -162,6 +162,17 @@ transcribed, a low tone means cancelled or failed; a failure also shows a
 types nothing. While one recording is transcribed you can already start the
 next; results are delivered in order.
 
+With `audio.mute_output: true` the sound output is muted while you record, so
+that music or a video does not end up in the dictation: the start tone plays,
+then the default output is muted, and it is unmuted before the stop or cancel
+tone. diktat mutes it with the first of `wpctl` (PipeWire), `pactl`
+(PulseAudio, or PipeWire with pipewire-pulse) and `amixer` (the ALSA `Master`
+control) that works; `diktat check` says which. An output you muted yourself
+stays muted, and one you unmute during a recording is left as it is. Without a
+tool that works, dictation goes on unmuted and a warning says why. Stopping
+the daemon while it records unmutes the output; should the daemon be killed,
+its next start does.
+
 Shortcuts are written as `ctrl+shift+space`, `super+alt+d`, `f13`, `pause`,
 `right_ctrl`, `ctrl+super`, `mouse4`. diktat registers them with the X server,
 so the focused application does not see them; a modifier used alone, such as
@@ -486,6 +497,7 @@ user running the daemon can use its socket.
 | Nothing is typed | `xdotool` installed? Try `--dry-run` to see whether text was recognized |
 | "the default source ... is muted" or "... is 0" | The sound server's default source is muted or at zero volume, which can happen without you noticing (a microphone mute key, a saved mixer state, a new audio route). `wpctl get-volume @DEFAULT_AUDIO_SOURCE@` or `pactl get-source-mute @DEFAULT_SOURCE@` shows it; `wpctl set-mute @DEFAULT_AUDIO_SOURCE@ 0` or `pactl set-source-mute @DEFAULT_SOURCE@ 0` unmutes it. diktat checks this at every recording start and never changes it itself. |
 | "the microphone ... delivered only digital silence" | The microphone recorded exact zeros: muted (see above, or a mute switch elsewhere) or not the one you speak into. On PipeWire or PulseAudio change the default source with `wpctl status` then `wpctl set-default <id>`, or `pactl set-default-source <name>`. `diktat devices` lists the ALSA microphones; pick one with `audio.input_device`. `diktat check` makes a short test recording. |
+| The sound output is not muted while recording, or stays muted | With `audio.mute_output: true`, `diktat check` names the tool and output it mutes, or says why none can: install `wpctl` (WirePlumber) or `pactl`. A daemon killed while recording leaves the output muted until its next start (the systemd unit restarts it); `wpctl set-mute @DEFAULT_AUDIO_SINK@ 0` or `pactl set-sink-mute @DEFAULT_SINK@ 0` unmutes it at once. |
 | "no speech detected" | The microphone records sound, but voice activity detection found no speech in it: `diktat record t.wav` and listen; pick `audio.input_device`; lower `vad.threshold` |
 | Old clipboard content is pasted | Raise `output.paste_delay_after_ms` |
 | Text appears twice or keys stick | Set `output.clear_modifiers: false`, or use `output.method: direct` |
@@ -501,8 +513,9 @@ words, filler-word removal (per language, also of held sounds such as
 timeout, paste methods, clipboard handling, auto-submit, trailing space,
 external script, a hook that rewrites the text before it is pasted (the
 [text filter](#text-filter)), LLM post-processing, pasting or copying the
-last transcript again, SIGUSR2 and command-line control, transcribing a WAV file and listing
-devices from the command line.
+last transcript again, muting the sound output while recording, SIGUSR2 and
+command-line control, transcribing a WAV file and listing devices from the
+command line.
 
 Added: profiles (a model, language, post-processing prompt and output method
 per shortcut), several models kept loaded at once, queued transcriptions, long
@@ -525,7 +538,6 @@ Not included:
   them, with a warning).
 - Dropping a transcript that only reads back the custom words or holds only
   punctuation.
-- Muting the system audio output while recording.
 - Keeping the microphone open between recordings (diktat opens it at every
   start; `vad.padding_ms` keeps audio before the speech, like Handy's VAD
   pre-roll).
@@ -568,8 +580,9 @@ the speech-to-text tests run when `DIKTAT_TEST_MODEL` points to a model file.
 a sound card: it downloads two small models, plays the test recording into a
 PulseAudio null sink that serves as the microphone, drives the daemon through
 the control socket and `SIGUSR2`, and checks the text an external script
-receives, the warnings for a muted or silent microphone and that a daemon
-without a notification service says so once and goes on. It needs
+receives, the warnings for a muted or silent microphone, that the speaker is
+muted with `pactl` while recording, and that a daemon without a notification
+service says so once and goes on. It needs
 `pulseaudio`, `pactl`, `paplay`, `python3`, the ALSA PulseAudio plugin and
 network access; everything it writes stays in a temporary directory.
 
@@ -580,8 +593,12 @@ the test recording, refuses a muted source or one at volume 0, warns about a
 source that delivers digital silence, and dictates through the daemon. A
 small notification service on the private session bus checks that these
 errors reach the desktop, replace each other when they repeat and never
-carry the dictated text. It needs `pipewire`, `wireplumber`,
-`pipewire-pulse`, `pipewire-alsa`, `pactl`, `paplay`, `dbus-daemon`, the ALSA
+carry the dictated text. With `audio.mute_output` it checks that the default
+sink is muted while recording and restored after a stop, a cancel, a SIGTERM
+and the next start after a kill, and, captured with `pw-record`, that the
+tones are heard in full while a sound played during the recording is not. It
+needs `pipewire`, `wireplumber`, `pipewire-pulse`, `pipewire-alsa`,
+`pw-record`, `pactl`, `paplay`, `dbus-daemon`, the ALSA
 PulseAudio and JACK plugins, `libjack`, PyGObject (`python3-gi`) and network
 access.
 
@@ -611,6 +628,7 @@ no physical GPU and does not cover ROCm.
 | `pipeline`, `daemon`, `control` | Job flow, main loop, control socket |
 | `status` | State file and signal for status bars |
 | `notify` | Desktop notifications of errors and warnings |
+| `mute` | Muting the sound output while recording |
 
 ## Contributing
 

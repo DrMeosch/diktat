@@ -90,6 +90,11 @@ audio:
   input_device: null
   max_recording_secs: 300   # a recording is stopped and transcribed after this long
   extra_recording_ms: 120   # keep recording briefly after the stop so endings are not cut
+  # Mute the default sound output while recording, so that music or a video
+  # does not end up in the dictation, with wpctl, pactl or amixer (the first
+  # that works). An output muted before stays muted; one unmuted during the
+  # recording is left as it is. The tones still play.
+  mute_output: false
   feedback:
     enabled: true           # start / stop / error tones
     volume: 0.5             # 0.0 - 1.0

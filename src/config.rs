@@ -55,6 +55,9 @@ pub struct AudioConfig {
     pub max_recording_secs: u64,
     /// Keep recording this long after the stop trigger so word endings are not clipped.
     pub extra_recording_ms: u64,
+    /// Mute the default sound output while recording, so that music or a
+    /// video does not end up in the dictation.
+    pub mute_output: bool,
     pub feedback: FeedbackConfig,
 }
 
@@ -64,6 +67,7 @@ impl Default for AudioConfig {
             input_device: None,
             max_recording_secs: 300,
             extra_recording_ms: 120,
+            mute_output: false,
             feedback: FeedbackConfig::default(),
         }
     }
@@ -953,6 +957,9 @@ pub struct Resolved {
     /// Where the last transcript is kept across restarts of the daemon;
     /// `None` without a runtime directory (then it is kept in memory only).
     pub last_file: Option<PathBuf>,
+    /// Names the sound output a recording muted (`audio.mute_output`), so
+    /// that the next start restores it should the daemon be killed.
+    pub mute_marker: PathBuf,
 }
 
 impl Resolved {
@@ -1136,6 +1143,7 @@ impl Config {
             status_file,
             output,
             last_file: default_last_path(env),
+            mute_marker: default_mute_marker_path(env),
         })
     }
 
@@ -1315,6 +1323,17 @@ pub fn default_last_path(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf
     env("XDG_RUNTIME_DIR")
         .filter(|d| d.starts_with('/'))
         .map(|dir| PathBuf::from(dir).join("diktat").join("last"))
+}
+
+/// The sound output a recording muted: `$XDG_RUNTIME_DIR/diktat/muted`, or
+/// without a runtime directory `$XDG_STATE_HOME/diktat/muted`.
+pub fn default_mute_marker_path(env: &dyn Fn(&str) -> Option<String>) -> PathBuf {
+    match env("XDG_RUNTIME_DIR").filter(|d| d.starts_with('/')) {
+        Some(dir) => PathBuf::from(dir).join("diktat").join("muted"),
+        None => xdg_dir(env, "XDG_STATE_HOME", ".local/state")
+            .join("diktat")
+            .join("muted"),
+    }
 }
 
 /// Status file for bars: `$XDG_RUNTIME_DIR/diktat/status`, or without a
@@ -1577,6 +1596,41 @@ profiles:
         assert_eq!(r.status_file, Path::new("/run/bar/diktat"));
         let err = resolve(&format!("{MINIMAL}status: {{file: bar/diktat}}\n")).unwrap_err();
         assert!(format!("{err:#}").contains("status.file"), "{err:#}");
+    }
+
+    #[test]
+    fn muting_the_sound_output_is_a_switch_with_its_marker_beside_the_status() {
+        let r = resolve(&format!("{MINIMAL}audio:\n  mute_output: true\n")).unwrap();
+        assert!(r.config.audio.mute_output);
+        let r = resolve(&format!("{MINIMAL}audio:\n  mute_output: false\n")).unwrap();
+        assert!(!r.config.audio.mute_output);
+        for value in ["yes please", "2", "[wpctl]"] {
+            let err = resolve(&format!("{MINIMAL}audio:\n  mute_output: {value}\n")).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("mute_output"),
+                "{value}: {err:#}"
+            );
+        }
+        // Profiles have no audio settings of their own.
+        let err = resolve(&format!("{MINIMAL}    mute_output: true\n")).unwrap_err();
+        assert!(format!("{err:#}").contains("mute_output"), "{err:#}");
+
+        let runtime = |k: &str| (k == "XDG_RUNTIME_DIR").then(|| "/run/user/1000".to_string());
+        let r = Config::from_yaml(MINIMAL)
+            .unwrap()
+            .resolve_with(&runtime)
+            .unwrap();
+        assert_eq!(r.mute_marker, Path::new("/run/user/1000/diktat/muted"));
+        assert_eq!(r.mute_marker.parent(), r.status_file.parent());
+        let state = |k: &str| match k {
+            "HOME" => Some("/home/me".to_string()),
+            "XDG_RUNTIME_DIR" => Some("rel".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            default_mute_marker_path(&state),
+            Path::new("/home/me/.local/state/diktat/muted")
+        );
     }
 
     #[test]

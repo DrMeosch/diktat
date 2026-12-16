@@ -14,14 +14,15 @@ RestartSec=3
 # read (chmod 600). The leading `-` lets the service start without it.
 EnvironmentFile=-%h/.config/diktat/env
 # Files the daemon creates (control socket, status file, last transcript,
-# saved recordings, models) are private to you.
+# the note of a sound output it muted, saved recordings, models) are private
+# to you.
 UMask=0077
 # Hardening. NoNewPrivileges also keeps an output.script or output.filter
 # from gaining privileges, e.g. with sudo; remove that line if your script
 # needs it.
 # Options that make paths read-only must leave the runtime directory (%t)
-# writable: the control socket, the status file and the last transcript
-# live there.
+# writable: the control socket, the status file, the last transcript and the
+# note of a muted sound output live there.
 NoNewPrivileges=yes
 LockPersonality=yes
 RestrictRealtime=yes
