@@ -12,15 +12,18 @@
 # plugin that `diktat devices` loads, `diktat record`, `diktat check`,
 # dictation through the daemon with the external-script output, the answer
 # of `diktat start` when the recording cannot start, the desktop
-# notifications on the session bus, and the sound output muted while
-# recording (`audio.mute_output`) as wpctl reports it and as it sounds: the
-# tones diktat plays and a tone played during the recording are captured
-# from the default sink with pw-record.
+# notifications on the session bus, the fallback to the default microphone
+# while the configured one is not plugged in and its use once it is, and the
+# sound output muted while recording (`audio.mute_output`) as wpctl reports
+# it and as it sounds: the tones diktat plays and a tone played during the
+# recording are captured from the default sink with pw-record.
 #
 # What is simulated: the microphone is a PipeWire source that records what is
 # played into a null sink, and tests/fixtures/jfk.wav is played into it in
 # real time. A microphone that delivers digital silence is the monitor of a
-# second null sink that nothing plays into. The status bar is the status file.
+# second null sink that nothing plays into. The configured microphone plugged
+# in while the daemon runs is an ALSA device of the PulseAudio plugin that
+# ~/.asoundrc defines. The status bar is the status file.
 # The desktop's notification service is a small Python one on the private
 # session bus that writes down what it is asked to show.
 #
@@ -629,6 +632,129 @@ step "shutdown"
 run kill -TERM "$daemon_pid"
 wait "$daemon_pid" || fail "the daemon exited with status $?"
 daemon_pid=
+
+# ---------------------------------------------------------------------------
+step "a configured microphone that is not plugged in"
+# ---------------------------------------------------------------------------
+headset=diktat-headset # the description of an ALSA device that does not exist yet
+config=$XDG_CONFIG_HOME/diktat/config.yml
+cp "$config" "$work/config-base.yml"
+{ cat "$work/config-base.yml"; printf 'audio:\n  input_device: %s\n' "$headset"; } >"$config"
+fallback_note="no audio input device matches \`$headset\` (audio.input_device, see \`diktat devices\`), so the default microphone \`$mic\` is used until one does"
+# Field $1 of the microphone in `diktat status --json`; None before a recording.
+microphone_field() {
+    "$bin" status --json |
+        python3 -c 'import json, sys; print((json.load(sys.stdin)["microphone"] or {}).get(sys.argv[1]))' "$1"
+}
+
+run "$bin" check >"$work/check-unplugged.txt" 2>&1 || true
+cat "$work/check-unplugged.txt"
+if grep -Fx "microphone: $mic (the system default, instead of audio.input_device)" "$work/check-unplugged.txt" >/dev/null &&
+    grep -Fx "warning: microphone: $fallback_note" "$work/check-unplugged.txt" >/dev/null; then
+    pass "check warned that the configured microphone is not there, naming the default used instead"
+else
+    fail "check did not warn that the configured microphone is not there"
+fi
+speak &
+player=$!
+run "$bin" record "$work/record-unplugged.wav" --secs 3 >"$work/record-unplugged.txt" 2>&1 || fail "record failed"
+wait "$player"
+cat "$work/record-unplugged.txt"
+if grep -Fx "warning: $fallback_note" "$work/record-unplugged.txt" >/dev/null &&
+    grep -F 'wrote' "$work/record-unplugged.txt" >/dev/null &&
+    ! grep -F 'digital silence' "$work/record-unplugged.txt" >/dev/null; then
+    pass "record warned and recorded from the default microphone"
+else
+    fail "record did not record from the default microphone with a warning"
+fi
+
+start_notification_service
+start_daemon
+if grep -F "$fallback_note" "$daemon_log" >/dev/null; then
+    pass "the daemon warned at the start that the configured microphone is not there"
+else
+    fail "the daemon did not warn at the start that the configured microphone is not there"
+fi
+if notified_awaits "Microphone not found" 1 &&
+    notifications "Microphone not found" | grep -F "$fallback_note" >/dev/null; then
+    pass "the desktop showed that the default microphone is used instead"
+else
+    fail "the desktop did not show that the default microphone is used instead"
+fi
+typed_before=$(typed_lines)
+for round in 1 2; do
+    run "$bin" start dictate >"$work/start-unplugged-$round.txt" 2>&1 ||
+        fail "start failed with the configured microphone unplugged"
+    cat "$work/start-unplugged-$round.txt"
+    if grep -Fx "recording (dictate); $fallback_note" "$work/start-unplugged-$round.txt" >/dev/null; then
+        pass "start $round said that the default microphone records"
+    else
+        fail "start $round did not say that the default microphone records"
+    fi
+    speak
+    sleep 0.5
+    run "$bin" stop
+    wait_idle
+done
+run cat "$out"
+if [ "$(typed_lines)" -eq $((typed_before + 2)) ] &&
+    [ "$(tail -n 2 "$out" | normalize | grep -oF "$phrase" | wc -l)" -eq 2 ]; then
+    pass "both dictations arrived through the default microphone"
+else
+    fail "the dictations did not arrive through the default microphone"
+fi
+run "$bin" status | tee "$work/status-unplugged.txt"
+if grep -Fx "microphone: $mic (the default: no audio input device matches \`$headset\`)" "$work/status-unplugged.txt" >/dev/null &&
+    [ "$(microphone_field name)" = "$mic" ] && [ "$(microphone_field fallback_for)" = "$headset" ]; then
+    pass "status said that the last recording used the default microphone"
+else
+    fail "status did not say that the last recording used the default microphone"
+fi
+if [ "$(notified_count "Microphone not found")" -eq 1 ]; then
+    pass "the fallback was shown once, not at every recording"
+else
+    fail "the fallback was shown $(notified_count "Microphone not found") times, expected once"
+fi
+
+step "the configured microphone plugged in while the daemon runs"
+# The headset records diktat_mic; the default source now records only
+# silence, so a transcript shows that the headset recorded it.
+cat >"$HOME/.asoundrc" <<ASOUNDRC
+pcm.diktat_headset {
+    type pulse
+    device diktat_mic
+    hint { show on description "$headset" }
+}
+ASOUNDRC
+run pactl set-default-source diktat_quiet.monitor
+run "$bin" start dictate >"$work/start-plugged.txt" 2>&1 || fail "start failed with the configured microphone plugged in"
+cat "$work/start-plugged.txt"
+grep -Fx "recording (dictate)" "$work/start-plugged.txt" >/dev/null ||
+    fail "start with the configured microphone plugged in did not answer plainly"
+speak
+sleep 0.5
+run "$bin" stop || fail "stop failed with the configured microphone plugged in"
+wait_idle
+run cat "$out"
+if [ "$(typed_lines)" -eq $((typed_before + 3)) ] && tail -n 1 "$out" | normalize | grep -F "$phrase" >/dev/null &&
+    [ "$(microphone_field name)" = "$headset" ] && [ "$(microphone_field fallback_for)" = None ] &&
+    grep -F "the configured microphone \`$headset\` is there again" "$daemon_log" >/dev/null; then
+    pass "the next recording used the configured microphone, without a restart"
+else
+    fail "the next recording did not use the configured microphone once plugged in"
+fi
+if [ "$(notified_count "Microphone not found")" -eq 1 ]; then
+    pass "plugging the microphone in showed nothing"
+else
+    fail "plugging the microphone in was shown on the desktop"
+fi
+rm "$HOME/.asoundrc"
+run pactl set-default-source diktat_mic
+run kill -TERM "$daemon_pid"
+wait "$daemon_pid" || fail "the daemon exited with status $?"
+daemon_pid=
+stop_notification_service
+mv "$work/config-base.yml" "$config"
 
 # ---------------------------------------------------------------------------
 step "the sound output muted while recording"

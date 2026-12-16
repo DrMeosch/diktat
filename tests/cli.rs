@@ -625,17 +625,50 @@ fn check_names_the_microphone_dictation_records_from() {
         "{text}"
     );
 
-    // A configured microphone that is not there is a warning, not an error.
+    // A configured microphone that is not there is a warning, not an error,
+    // that names the default microphone used instead.
     let missing = "audio:\n  input_device: diktat-no-such-microphone\n";
     let o = diktat(&["-c", &local_model_config(dir.path(), missing), "check"]);
     assert_succeeded(&o);
     let text = stdout(&o);
     assert!(
         text.contains(
-            "warning: microphone: no audio input device matches `diktat-no-such-microphone`"
+            "microphone: Default Audio Device (the system default, instead of audio.input_device)"
         ),
         "{text}"
     );
+    assert!(
+        text.contains(
+            "warning: microphone: no audio input device matches `diktat-no-such-microphone` (audio.input_device, see `diktat devices`), so the default microphone `Default Audio Device` is used until one does"
+        ),
+        "{text}"
+    );
+}
+
+#[test]
+fn record_says_when_it_cannot_read_the_configuration() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.yml");
+    std::fs::write(&config, "audio:\n  input_device: [not, a, name]\n").unwrap();
+    let wav = dir.path().join("t.wav");
+    // Whether a microphone records here or not, the configuration that
+    // would name it is not silently ignored.
+    let o = diktat(&[
+        "-c",
+        config.to_str().unwrap(),
+        "record",
+        wav.to_str().unwrap(),
+        "--secs",
+        "1",
+    ]);
+    let text = stdout(&o);
+    assert!(
+        text.contains(
+            "warning: the configuration cannot be read, so the default microphone records: "
+        ),
+        "{text}"
+    );
+    assert!(text.contains(&config.display().to_string()), "{text}");
 }
 
 /// Three seconds of silence as a 16 kHz WAV file.

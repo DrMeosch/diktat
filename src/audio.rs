@@ -616,20 +616,55 @@ fn silenced_default_source() -> Option<SilencedSource> {
     })
 }
 
-/// [`silenced_default_source`] when `device` records from that source.
-fn silenced_source(device: &cpal::Device) -> Option<SilencedSource> {
-    let id = device.id().ok()?;
-    if !SERVER_DEFAULT_PCMS.contains(&id.id()) {
-        return None;
-    }
-    silenced_default_source()
+/// Whether `device` records from the sound server's default source.
+fn records_server_default(device: &cpal::Device) -> bool {
+    device
+        .id()
+        .is_ok_and(|id| SERVER_DEFAULT_PCMS.contains(&id.id()))
 }
 
-/// What the microphone `wanted` (as in `audio.input_device`) is, and whether
-/// it records only silence because its source is muted or at zero volume.
-pub fn input_device(wanted: Option<&str>) -> Result<(String, Option<SilencedSource>)> {
-    let device = find_device(wanted, true)?;
-    Ok((device_name(&device), silenced_source(&device)))
+/// [`silenced_default_source`] when `device` records from that source.
+fn silenced_source(device: &cpal::Device) -> Option<SilencedSource> {
+    records_server_default(device)
+        .then(silenced_default_source)
+        .flatten()
+}
+
+/// The microphone a recording records from, as the lookup of
+/// `audio.input_device` at its start found it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Input {
+    /// Its name, as `diktat devices` lists it.
+    pub name: String,
+    /// The `audio.input_device` setting when no microphone it names is
+    /// present (not plugged in), so that the system default is used instead.
+    pub fallback_for: Option<String>,
+}
+
+impl Input {
+    /// What the fallback to the default microphone means, for the log, the
+    /// desktop and `diktat check`; `None` when there is no fallback.
+    pub fn fallback_note(&self) -> Option<String> {
+        self.fallback_for.as_ref().map(|wanted| {
+            format!(
+                "no audio input device matches `{wanted}` (audio.input_device, see \
+                 `diktat devices`), so the default microphone `{}` is used until one does",
+                self.name
+            )
+        })
+    }
+}
+
+/// The microphone a recording would use now for `wanted` (as in
+/// `audio.input_device`), and whether it records only silence because its
+/// source is muted or at zero volume.
+pub fn input_device(wanted: Option<&str>) -> Result<(Input, Option<SilencedSource>)> {
+    let found = find_input(wanted)?;
+    let input = Input {
+        name: device_name(&found.device),
+        fallback_for: found.fallback_for,
+    };
+    Ok((input, silenced_source(&found.device)))
 }
 
 /// What to check when the microphone `device` delivered digital silence.
@@ -666,6 +701,11 @@ fn wanted_name(wanted: Option<&str>) -> Option<&str> {
         .filter(|w| !w.is_empty() && *w != "default")
 }
 
+/// Whether the device name `name` contains `wanted`, ignoring case.
+fn name_matches(name: &str, wanted: &str) -> bool {
+    name.to_lowercase().contains(&wanted.to_lowercase())
+}
+
 /// The first of `devices` whose name contains `wanted`, ignoring case. The
 /// devices after it are not looked at (each one costs opening the device).
 fn matching<T>(
@@ -673,41 +713,151 @@ fn matching<T>(
     mut name: impl FnMut(&T) -> String,
     wanted: &str,
 ) -> Option<T> {
-    let needle = wanted.to_lowercase();
     devices
         .into_iter()
-        .find(|device| name(device).to_lowercase().contains(&needle))
+        .find(|device| name_matches(&name(device), wanted))
 }
 
-/// The device a setting names, looked up now: a device plugged in after the
-/// daemon started is found at the next recording.
-fn find_device(wanted: Option<&str>, input: bool) -> Result<cpal::Device> {
+/// The output device a setting names, looked up now: a device plugged in
+/// after the daemon started is found at the next use.
+fn find_output(wanted: Option<&str>) -> Result<cpal::Device> {
     let host = cpal::default_host();
-    let kind = if input { "input" } else { "output" };
     match wanted_name(wanted) {
-        None => if input {
-            host.default_input_device()
-        } else {
-            host.default_output_device()
-        }
-        .ok_or_else(|| anyhow!("no default audio {kind} device")),
+        None => host
+            .default_output_device()
+            .ok_or_else(|| anyhow!("no default audio output device")),
         Some(wanted) => {
             quiet_jack();
             let usable = host
                 .devices()
                 .context("cannot enumerate audio devices")?
-                .filter(|device| {
-                    if input {
-                        device.default_input_config().is_ok()
-                    } else {
-                        device.default_output_config().is_ok()
-                    }
-                });
+                .filter(|device| device.default_output_config().is_ok());
             matching(usable, device_name, wanted).ok_or_else(|| {
-                anyhow!("no audio {kind} device matches `{wanted}` (see `diktat devices`)")
+                anyhow!("no audio output device matches `{wanted}` (see `diktat devices`)")
             })
         }
     }
+}
+
+/// The microphone [`find_input`] found.
+struct FoundInput<D, C> {
+    device: D,
+    /// Its configuration, when it was opened to find it.
+    config: Option<C>,
+    /// See [`Input::fallback_for`].
+    fallback_for: Option<String>,
+}
+
+/// Whether a device that cannot be opened for recording with `kind` is no
+/// microphone that is there: unplugged, or one that cannot record at all.
+/// Any other failure (busy, permission denied, a sound server that does not
+/// answer) is of a microphone that is there, and an error: recording from
+/// another one instead would hide it.
+fn is_absent(kind: cpal::ErrorKind) -> bool {
+    matches!(
+        kind,
+        cpal::ErrorKind::DeviceNotAvailable | cpal::ErrorKind::UnsupportedOperation
+    )
+}
+
+/// Why a microphone that is there cannot be opened, in words.
+fn open_failure(e: &cpal::Error) -> String {
+    match e.kind() {
+        cpal::ErrorKind::DeviceBusy => {
+            "it is busy: another program (such as the sound server) holds it".to_string()
+        }
+        cpal::ErrorKind::PermissionDenied => {
+            "permission denied (is the user in the `audio` group?)".to_string()
+        }
+        _ => e.to_string(),
+    }
+}
+
+/// The microphone `wanted` (as in `audio.input_device`) names, looked up now,
+/// so that one plugged in or out since the last recording is noticed: the
+/// first input device whose name matches and that opens. When none of them
+/// is there, the system default is used instead (see [`is_absent`]).
+///
+/// Only the devices whose name matches are opened; `devices` lists the
+/// input devices without opening them, and `default` is the system default,
+/// which is opened by whoever records from it.
+fn find_input_in<D, C, I>(
+    wanted: Option<&str>,
+    devices: impl FnOnce() -> Result<I>,
+    name: impl Fn(&D) -> String,
+    mut open: impl FnMut(&D) -> std::result::Result<C, cpal::Error>,
+    default: impl FnOnce() -> Option<D>,
+) -> Result<FoundInput<D, C>>
+where
+    I: IntoIterator<Item = D>,
+{
+    let Some(wanted) = wanted_name(wanted) else {
+        let device = default().ok_or_else(|| anyhow!("no default audio input device"))?;
+        return Ok(FoundInput {
+            device,
+            config: None,
+            fallback_for: None,
+        });
+    };
+    let mut unusable = None;
+    for device in devices()? {
+        let found = name(&device);
+        if !name_matches(&found, wanted) {
+            continue;
+        }
+        match open(&device) {
+            Ok(config) => {
+                return Ok(FoundInput {
+                    device,
+                    config: Some(config),
+                    fallback_for: None,
+                })
+            }
+            Err(e) if is_absent(e.kind()) => {
+                log::debug!("microphone `{found}` is not there: {e}")
+            }
+            Err(e) => {
+                unusable.get_or_insert((found, e));
+            }
+        }
+    }
+    if let Some((found, e)) = unusable {
+        bail!(
+            "the microphone `{found}` (audio.input_device: {wanted}) cannot be opened: {}",
+            open_failure(&e)
+        );
+    }
+    let device = default().ok_or_else(|| {
+        anyhow!(
+            "no audio input device matches `{wanted}` (see `diktat devices`), and there is \
+             no default audio input device either"
+        )
+    })?;
+    Ok(FoundInput {
+        device,
+        config: None,
+        fallback_for: Some(wanted.to_string()),
+    })
+}
+
+/// [`find_input_in`] on the audio devices of the system.
+fn find_input(
+    wanted: Option<&str>,
+) -> Result<FoundInput<cpal::Device, cpal::SupportedStreamConfig>> {
+    let host = cpal::default_host();
+    find_input_in(
+        wanted,
+        || {
+            quiet_jack();
+            Ok(host
+                .devices()
+                .context("cannot enumerate audio devices")?
+                .filter(|device| device.supports_input()))
+        },
+        device_name,
+        |device| device.default_input_config(),
+        || host.default_input_device(),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -740,8 +890,12 @@ impl ActiveRecording {
 pub struct Recorder {
     device: Option<String>,
     active: Option<ActiveRecording>,
-    /// The device of the latest recording.
-    last: Option<cpal::Device>,
+    /// The microphone of the latest recording, and whether it records from
+    /// the sound server's default source. Not the device itself: holding
+    /// one keeps the ALSA configuration loaded, so that an ALSA device
+    /// defined (or a `~/.asoundrc` changed) while diktat runs would go
+    /// unseen until a restart.
+    last: Option<(Input, bool)>,
 }
 
 impl Recorder {
@@ -757,58 +911,45 @@ impl Recorder {
         self.active.is_some()
     }
 
-    /// Start recording. A microphone whose source the sound server reports
-    /// as muted or at zero volume is refused, with the way to fix it: it
-    /// would record only silence.
-    pub fn start(&mut self) -> Result<()> {
-        if self.active.is_some() {
-            return Ok(());
+    /// Start recording, from the configured microphone, or from the default
+    /// one when the configured one is not there; returns which. A
+    /// microphone whose source the sound server reports as muted or at zero
+    /// volume is refused, with the way to fix it: it would record only
+    /// silence.
+    pub fn start(&mut self) -> Result<Input> {
+        if let (Some(_), Some((input, _))) = (&self.active, &self.last) {
+            return Ok(input.clone());
         }
-        let device = find_device(self.device.as_deref(), true)?;
-        if let Some(source) = silenced_source(&device) {
-            bail!("microphone `{}`: {source}", device_name(&device));
-        }
-        let supported = device
-            .default_input_config()
-            .context("cannot query microphone configuration")?;
-        let format = supported.sample_format();
-        let config: cpal::StreamConfig = supported.into();
-        let channels = config.channels as usize;
-        let rate = config.sample_rate;
-        let buffer = Arc::new(Mutex::new(Vec::<f32>::with_capacity(rate as usize)));
-
-        let stream = match format {
-            SampleFormat::F32 => input_stream::<f32>(&device, config, channels, buffer.clone()),
-            SampleFormat::I16 => input_stream::<i16>(&device, config, channels, buffer.clone()),
-            SampleFormat::I32 => input_stream::<i32>(&device, config, channels, buffer.clone()),
-            SampleFormat::U16 => input_stream::<u16>(&device, config, channels, buffer.clone()),
-            SampleFormat::I8 => input_stream::<i8>(&device, config, channels, buffer.clone()),
-            SampleFormat::U8 => input_stream::<u8>(&device, config, channels, buffer.clone()),
-            SampleFormat::F64 => input_stream::<f64>(&device, config, channels, buffer.clone()),
-            other => bail!("unsupported microphone sample format {other}"),
-        }
-        .with_context(|| format!("cannot open microphone `{}`", device_name(&device)))?;
-        stream.play().context("cannot start microphone stream")?;
-        log::debug!(
-            "recording from `{}` at {rate} Hz, {channels} ch, {format}",
-            device_name(&device)
-        );
-        self.active = Some(ActiveRecording {
-            _stream: stream,
-            buffer,
-            resampler: StreamResampler::new(rate, MODEL_RATE),
-            recorded: Vec::with_capacity(MODEL_RATE as usize * 30),
-            taken: 0,
-        });
-        self.last = Some(device);
-        Ok(())
+        let found = find_input(self.device.as_deref())?;
+        let input = Input {
+            name: device_name(&found.device),
+            fallback_for: found.fallback_for,
+        };
+        let active = start_capture(&found.device, &input.name, found.config).map_err(|e| {
+            match &input.fallback_for {
+                Some(wanted) => e.context(format!(
+                    "no audio input device matches `{wanted}` (audio.input_device, see \
+                     `diktat devices`), and the default microphone cannot be used either"
+                )),
+                None => e,
+            }
+        })?;
+        self.active = Some(active);
+        self.last = Some((input.clone(), records_server_default(&found.device)));
+        Ok(input)
     }
 
     /// What to check, now that the latest recording turned out to be
     /// digital silence (see [`is_digital_silence`]).
     pub fn silence_report(&self) -> String {
         match &self.last {
-            Some(device) => silence_report(&device_name(device), silenced_source(device).as_ref()),
+            Some((input, server_default)) => silence_report(
+                &input.name,
+                server_default
+                    .then(silenced_default_source)
+                    .flatten()
+                    .as_ref(),
+            ),
             None => silence_report("unknown", None),
         }
     }
@@ -850,10 +991,55 @@ impl Recorder {
     }
 }
 
+/// Open a capture stream on `device` (called `name`), with `config` when
+/// the lookup already queried it.
+fn start_capture(
+    device: &cpal::Device,
+    name: &str,
+    config: Option<cpal::SupportedStreamConfig>,
+) -> Result<ActiveRecording> {
+    if let Some(source) = silenced_source(device) {
+        bail!("microphone `{name}`: {source}");
+    }
+    let supported = match config {
+        Some(config) => config,
+        None => device
+            .default_input_config()
+            .context("cannot query microphone configuration")?,
+    };
+    let format = supported.sample_format();
+    let config: cpal::StreamConfig = supported.into();
+    let channels = config.channels as usize;
+    let rate = config.sample_rate;
+    let buffer = Arc::new(Mutex::new(Vec::<f32>::with_capacity(rate as usize)));
+
+    let stream = match format {
+        SampleFormat::F32 => input_stream::<f32>(device, config, channels, buffer.clone()),
+        SampleFormat::I16 => input_stream::<i16>(device, config, channels, buffer.clone()),
+        SampleFormat::I32 => input_stream::<i32>(device, config, channels, buffer.clone()),
+        SampleFormat::U16 => input_stream::<u16>(device, config, channels, buffer.clone()),
+        SampleFormat::I8 => input_stream::<i8>(device, config, channels, buffer.clone()),
+        SampleFormat::U8 => input_stream::<u8>(device, config, channels, buffer.clone()),
+        SampleFormat::F64 => input_stream::<f64>(device, config, channels, buffer.clone()),
+        other => bail!("unsupported microphone sample format {other}"),
+    }
+    .with_context(|| format!("cannot open microphone `{name}`"))?;
+    stream.play().context("cannot start microphone stream")?;
+    log::debug!("recording from `{name}` at {rate} Hz, {channels} ch, {format}");
+    Ok(ActiveRecording {
+        _stream: stream,
+        buffer,
+        resampler: StreamResampler::new(rate, MODEL_RATE),
+        recorded: Vec::with_capacity(MODEL_RATE as usize * 30),
+        taken: 0,
+    })
+}
+
 /// What the daemon needs from a microphone. [`Recorder`] is the real one;
 /// the daemon's tests plug in a fake.
 pub trait Microphone {
-    fn start(&mut self) -> Result<()>;
+    /// Start recording; returns the microphone it records from.
+    fn start(&mut self) -> Result<Input>;
     /// The 16 kHz mono samples captured since the previous call (or the
     /// start); empty when not recording.
     fn take_new(&mut self) -> Vec<f32>;
@@ -869,7 +1055,7 @@ impl Microphone for Recorder {
         Recorder::silence_report(self)
     }
 
-    fn start(&mut self) -> Result<()> {
+    fn start(&mut self) -> Result<Input> {
         Recorder::start(self)
     }
 
@@ -946,7 +1132,7 @@ pub fn play(samples: &[f32], rate: u32, volume: f32, device: Option<&str>) -> Re
     if samples.is_empty() || volume <= 0.0 {
         return Ok(());
     }
-    let device = find_device(device, false)?;
+    let device = find_output(device)?;
     let supported = device
         .default_output_config()
         .context("cannot query output configuration")?;
@@ -1009,6 +1195,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
 
     fn sine(freq: f32, rate: u32, secs: f32) -> Vec<f32> {
         (0..(rate as f32 * secs) as usize)
@@ -1443,6 +1630,201 @@ mod tests {
         );
         assert_eq!(found, Some("PipeWire Sound Server"));
         assert_eq!(looked_at.len(), 2);
+    }
+
+    /// A device in a fake device list: its name and what opening it for
+    /// recording gives.
+    #[derive(Debug, Clone, PartialEq)]
+    struct FakeDevice {
+        name: &'static str,
+        opens: std::result::Result<(), cpal::ErrorKind>,
+    }
+
+    fn there(name: &'static str) -> FakeDevice {
+        FakeDevice {
+            name,
+            opens: Ok(()),
+        }
+    }
+
+    fn failing(name: &'static str, kind: cpal::ErrorKind) -> FakeDevice {
+        FakeDevice {
+            name,
+            opens: Err(kind),
+        }
+    }
+
+    /// [`find_input_in`] on `devices`, with `default` as the system default;
+    /// also returns the names of the devices it opened.
+    fn find_fake(
+        wanted: Option<&str>,
+        devices: &[FakeDevice],
+        default: Option<&'static str>,
+    ) -> (Result<FoundInput<FakeDevice, ()>>, Vec<&'static str>) {
+        let opened = RefCell::new(Vec::new());
+        let found = find_input_in(
+            wanted,
+            || Ok(devices.to_vec()),
+            |d: &FakeDevice| d.name.to_string(),
+            |d| {
+                opened.borrow_mut().push(d.name);
+                d.opens.map_err(cpal::Error::from)
+            },
+            || default.map(there),
+        );
+        (found, opened.into_inner())
+    }
+
+    const SYSTEM_DEFAULT: Option<&str> = Some("Default Audio Device");
+
+    #[test]
+    fn without_a_configured_microphone_the_default_is_used_and_nothing_is_opened() {
+        let devices = [there("USB Headset")];
+        for unset in [None, Some(""), Some("default")] {
+            let (found, opened) = find_fake(unset, &devices, SYSTEM_DEFAULT);
+            let found = found.unwrap();
+            assert_eq!(found.device.name, "Default Audio Device");
+            assert_eq!(found.fallback_for, None, "{unset:?}");
+            assert!(found.config.is_none());
+            assert!(opened.is_empty(), "{opened:?}");
+        }
+        let (found, _) = find_fake(None, &devices, None);
+        let err = format!("{:#}", found.err().unwrap());
+        assert_eq!(err, "no default audio input device");
+    }
+
+    #[test]
+    fn a_configured_microphone_that_is_there_is_used() {
+        let devices = [there("HDA Intel PCH, ALC257 Analog"), there("USB Headset")];
+        let (found, opened) = find_fake(Some("headset"), &devices, SYSTEM_DEFAULT);
+        let found = found.unwrap();
+        assert_eq!(found.device.name, "USB Headset");
+        assert_eq!(found.fallback_for, None);
+        assert!(found.config.is_some(), "its configuration is kept");
+        // Only the device whose name matches was opened.
+        assert_eq!(opened, ["USB Headset"]);
+    }
+
+    #[test]
+    fn a_configured_microphone_that_is_not_there_falls_back_to_the_default() {
+        let devices = [there("HDA Intel PCH, ALC257 Analog")];
+        let (found, opened) = find_fake(Some("USB Headset"), &devices, SYSTEM_DEFAULT);
+        let found = found.unwrap();
+        assert_eq!(found.device.name, "Default Audio Device");
+        assert_eq!(found.fallback_for.as_deref(), Some("USB Headset"));
+        assert!(opened.is_empty(), "{opened:?}");
+
+        let input = Input {
+            name: found.device.name.to_string(),
+            fallback_for: found.fallback_for,
+        };
+        let note = input.fallback_note().unwrap();
+        assert!(note.contains("`USB Headset`"), "{note}");
+        assert!(note.contains("`Default Audio Device`"), "{note}");
+        assert!(note.contains("audio.input_device"), "{note}");
+        let configured = Input {
+            name: "USB Headset".into(),
+            fallback_for: None,
+        };
+        assert_eq!(configured.fallback_note(), None);
+    }
+
+    #[test]
+    fn a_microphone_that_is_gone_or_cannot_record_counts_as_not_there() {
+        // Unplugged between the listing and the opening, or a device of
+        // that name that only plays.
+        for kind in [
+            cpal::ErrorKind::DeviceNotAvailable,
+            cpal::ErrorKind::UnsupportedOperation,
+        ] {
+            let devices = [failing("USB Headset", kind)];
+            let (found, opened) = find_fake(Some("usb"), &devices, SYSTEM_DEFAULT);
+            let found = found.unwrap();
+            assert_eq!(found.device.name, "Default Audio Device", "{kind:?}");
+            assert_eq!(found.fallback_for.as_deref(), Some("usb"));
+            assert_eq!(opened, ["USB Headset"]);
+        }
+    }
+
+    #[test]
+    fn a_microphone_that_is_there_but_cannot_be_opened_is_an_error_not_a_fallback() {
+        let cases = [
+            (cpal::ErrorKind::DeviceBusy, "it is busy"),
+            (cpal::ErrorKind::PermissionDenied, "permission denied"),
+            (cpal::ErrorKind::BackendError, "unclassified error"),
+        ];
+        for (kind, why) in cases {
+            let devices = [failing("USB Headset", kind)];
+            let (found, _) = find_fake(Some("usb"), &devices, SYSTEM_DEFAULT);
+            let err = format!("{:#}", found.err().expect("an error"));
+            assert!(
+                err.starts_with(
+                    "the microphone `USB Headset` (audio.input_device: usb) cannot be opened: "
+                ),
+                "{err}"
+            );
+            assert!(err.contains(why), "{kind:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn the_first_matching_microphone_that_opens_is_used() {
+        // ALSA lists a card under several names; the first that opens wins,
+        // as before a missing microphone fell back.
+        let devices = [
+            failing("USB Headset, USB Audio (hw)", cpal::ErrorKind::DeviceBusy),
+            failing(
+                "USB Headset, USB Audio (front)",
+                cpal::ErrorKind::DeviceNotAvailable,
+            ),
+            there("USB Headset, USB Audio (dsnoop)"),
+            there("USB Headset, USB Audio (plughw)"),
+        ];
+        let (found, opened) = find_fake(Some("usb headset"), &devices, SYSTEM_DEFAULT);
+        assert_eq!(
+            found.unwrap().device.name,
+            "USB Headset, USB Audio (dsnoop)"
+        );
+        assert_eq!(opened.len(), 3, "{opened:?}");
+    }
+
+    #[test]
+    fn each_lookup_sees_the_devices_of_its_time() {
+        // Unplugged, plugged back in, unplugged again: each recording start
+        // looks again, so no restart is needed.
+        let plugged = [there("USB Headset")];
+        let unplugged: [FakeDevice; 0] = [];
+        let expected = [
+            (&unplugged[..], "Default Audio Device", Some("usb")),
+            (&plugged[..], "USB Headset", None),
+            (&unplugged[..], "Default Audio Device", Some("usb")),
+        ];
+        for (devices, used, fallback) in expected {
+            let (found, _) = find_fake(Some("usb"), devices, SYSTEM_DEFAULT);
+            let found = found.unwrap();
+            assert_eq!(found.device.name, used);
+            assert_eq!(found.fallback_for.as_deref(), fallback);
+        }
+    }
+
+    #[test]
+    fn without_the_configured_and_the_default_microphone_the_error_names_both() {
+        let (found, _) = find_fake(Some("USB Headset"), &[], None);
+        let err = format!("{:#}", found.err().expect("an error"));
+        assert_eq!(
+            err,
+            "no audio input device matches `USB Headset` (see `diktat devices`), and there \
+             is no default audio input device either"
+        );
+        // A device list that cannot be read is an error too, not a fallback.
+        let found = find_input_in(
+            Some("usb"),
+            || -> Result<Vec<FakeDevice>> { bail!("cannot enumerate audio devices") },
+            |d: &FakeDevice| d.name.to_string(),
+            |_| Ok::<(), cpal::Error>(()),
+            || Some(there("Default Audio Device")),
+        );
+        assert!(found.is_err());
     }
 
     #[test]
