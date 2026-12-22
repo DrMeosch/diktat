@@ -268,15 +268,19 @@ urgency and how long they stay.
 `output.method` (globally or per profile): `ctrl_v`, `ctrl_shift_v` (terminals),
 `shift_insert`, `direct` (typed with `xdotool type`), `clipboard`,
 `external_script` (the text goes to the program in `output.script` on stdin,
-with the profile name as its argument, instead of being pasted), `stdout`,
+with the profile name as its argument, instead of being pasted; it is killed
+after `output.script_timeout_ms`, default 30000, `null` for no limit), `stdout`,
 `none`. Paste methods restore the previous
 clipboard text unless `clipboard: keep`. `auto_submit: enter` presses Enter
 afterwards.
 
 Paste methods pass the text through the clipboard, so clipboard history tools
-(Klipper, CopyQ, GPaste, ...) see every dictation; use `direct` for sensitive
-text. A password that a password manager put on the clipboard is not restored
-as ordinary text; the clipboard is emptied after the paste instead.
+(Klipper, CopyQ, GPaste, ...) can see every dictation. With `clipboard:
+restore` it is marked like a password, which tools that honour the mark do not
+keep, and it does not stay on the clipboard: without a previous text to
+restore the clipboard is emptied. A password that a password manager put on
+the clipboard is not restored as ordinary text; the clipboard is emptied after
+the paste instead. Use `direct` for sensitive text.
 
 `diktat last` delivers the last transcript again, for example into the right
 window after a dictation went to the wrong one: bound to a key in the window
@@ -402,7 +406,9 @@ transcript is used. The reply is typed as one line without control characters;
 
 A provider with an API key is used only over `https://` or on this machine.
 For plain `http://` to another machine, which sends the key and the
-transcripts unencrypted, set `allow_plain_http: true` on the provider.
+transcripts unencrypted, set `allow_plain_http: true` on the provider. A
+provider without a key is used over plain `http://` too, but the log and
+`diktat check` warn about it unless `allow_plain_http` is set.
 
 ### Text filter
 
@@ -438,7 +444,8 @@ before the output, in the order the dictations were made. `command` is the
 program and its arguments, run without a shell; the program is a path
 (absolute or `~/...`) or a name looked up on `PATH`. The text arrives with a
 trailing line break, and stdin is closed after it. The program runs
-with diktat's environment plus `DIKTAT_PROFILE`, the profile's name; what it
+with diktat's environment, without the variables `api_key_env` names, plus
+`DIKTAT_PROFILE`, the profile's name; what it
 writes to stderr goes to diktat's log. Its output is typed as one line without
 control characters, like an LLM reply; `post_process: {multi_line: true}`
 keeps its line breaks.
@@ -491,7 +498,9 @@ profiles:
 files are downloaded from. `files` maps each quantization to a file in the
 repository's top directory; `quant` picks the one a profile gets without
 `:QUANT` (`whisper-large-v3-turbo-german:F16` names the other). `size` and
-`sha256` are optional; when given, the download is checked against them. The
+`sha256` are optional; when given, the download is checked against them. Give
+the `sha256`: without it `diktat check` warns, the log names the checksum of
+the file downloaded, and a download over plain `http://` is refused. The
 Hugging Face page of a file shows both. The files are stored in a directory
 named after the id inside the models directory. An id that is already in the
 catalog is rejected.

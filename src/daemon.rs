@@ -1421,6 +1421,9 @@ pub fn run(resolved: Resolved, options: RunOptions) -> Result<()> {
             }
         );
     }
+    for why in resolved.plain_http_warnings() {
+        log::warn!("{why}");
+    }
     let obsolete = cfg.hotkeys.obsolete();
     if !obsolete.is_empty() {
         log::warn!("{}", config::obsolete_options_message(&obsolete));

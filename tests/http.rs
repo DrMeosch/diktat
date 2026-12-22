@@ -395,6 +395,43 @@ fn checksum_is_compared_without_regard_to_case_and_may_be_absent_for_configured_
 }
 
 #[test]
+fn an_unverifiable_download_over_plain_http_is_refused() {
+    let source = DownloadSource {
+        // TEST-NET-1: refused before anything connects to it.
+        url: "http://192.0.2.1/a/b/resolve/main/m.bin".into(),
+        size: 0,
+        sha256: String::new(),
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let started = Instant::now();
+    let err = download(&source, &dir.path().join("m.bin"), &mut |_, _| {}).unwrap_err();
+    assert!(err.to_string().contains("sha256"), "{err}");
+    assert!(started.elapsed() < Duration::from_secs(1));
+}
+
+#[test]
+fn an_unverifiable_download_is_not_redirected_to_plain_http_elsewhere() {
+    let (other, _seen) = serve(|_| Reply::bytes(200, b"tampered"));
+    // 0.0.0.0 reaches this machine but does not count as loopback.
+    let location = format!("{}/m.bin", other.replace("127.0.0.1", "0.0.0.0"));
+    let (url, _seen) = serve(move |_| {
+        let mut reply = Reply::bytes(302, b"");
+        reply.headers.push(("Location".into(), location.clone()));
+        reply
+    });
+    let source = DownloadSource {
+        url: format!("{url}/m.bin"),
+        size: 0,
+        sha256: String::new(),
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("m.bin");
+    let err = download(&source, &dest, &mut |_, _| {}).unwrap_err();
+    assert!(err.to_string().contains("redirects"), "{err}");
+    assert!(!dest.exists());
+}
+
+#[test]
 fn fetch_model_downloads_once_and_then_leaves_the_file_alone() {
     let data = payload();
     let (url, seen) = serve_ranges(&data);

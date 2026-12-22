@@ -22,7 +22,7 @@ use diktat::llm::HttpLlm;
 use diktat::mute;
 use diktat::notify::{SessionBus, SESSION_BUS_HINT};
 use diktat::pipeline::{CancelFlag, Job, Outcome, Pipeline, PipelineSettings, SaveAudio, TextSink};
-use diktat::EXAMPLE_CONFIG;
+use diktat::{text, EXAMPLE_CONFIG};
 
 #[derive(Parser)]
 #[command(
@@ -199,7 +199,8 @@ fn init_logging(level: u8) {
         if timestamps {
             write!(buf, "{} ", buf.timestamp_millis())?;
         }
-        writeln!(buf, "{:<5} {}", record.level(), record.args())
+        let message = text::printable(&record.args().to_string());
+        writeln!(buf, "{:<5} {message}", record.level())
     });
     builder.target(env_logger::Target::Stderr);
     let _ = builder.try_init();
@@ -217,7 +218,23 @@ fn load_config(cli: &Cli) -> Result<Resolved> {
     // Unknown model names are configuration errors too.
     daemon::resolve_models(&resolved)
         .with_context(|| format!("in {}", config_path(cli).display()))?;
+    forget_api_keys(&resolved);
     Ok(resolved)
+}
+
+/// Take the API keys out of the environment, which every program diktat
+/// starts (a filter, a script, xdotool, wpctl) would inherit; `resolved`
+/// holds them now. Call it before any thread is started.
+fn forget_api_keys(resolved: &Resolved) {
+    for provider in resolved.config.llm.providers.values() {
+        let name = provider
+            .api_key_env
+            .as_ref()
+            .filter(|var| !var.is_empty() && !var.contains(['=', '\0']));
+        if let Some(var) = name {
+            std::env::remove_var(var);
+        }
+    }
 }
 
 /// The validated configuration; the profiles' models are not looked up.
@@ -242,8 +259,22 @@ fn socket_path(cli: &Cli) -> PathBuf {
         .unwrap_or_else(|| config::default_socket_path(&|k| std::env::var(k).ok()))
 }
 
+/// Keep recordings, transcripts and API keys out of core dumps. Only the soft
+/// limit: programs diktat starts may raise theirs again.
+fn disable_core_dumps() {
+    use rustix::process::{getrlimit, setrlimit, Resource, Rlimit};
+    let limit = Rlimit {
+        current: Some(0),
+        maximum: getrlimit(Resource::Core).maximum,
+    };
+    if let Err(e) = setrlimit(Resource::Core, limit) {
+        eprintln!("warning: cannot turn off core dumps: {e}");
+    }
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    disable_core_dumps();
     // alsa-lib reports every plugin it probes on stderr; keep that out of the
     // way unless the engine-level log was asked for.
     if !matches!(&cli.command, Command::Run(args) if args.verbose) {
@@ -252,7 +283,7 @@ fn main() -> ExitCode {
     match dispatch(&cli) {
         Ok(code) => code,
         Err(e) => {
-            eprintln!("error: {e:#}");
+            eprintln!("error: {}", text::printable(&format!("{e:#}")));
             ExitCode::FAILURE
         }
     }
@@ -345,7 +376,7 @@ fn client(cli: &Cli, request: Request) -> Result<ExitCode> {
         println!("{}", response.text.as_ref().unwrap_or(&response.message));
         Ok(ExitCode::SUCCESS)
     } else {
-        eprintln!("error: {}", response.message);
+        eprintln!("error: {}", text::printable(&response.message));
         Ok(ExitCode::FAILURE)
     }
 }
@@ -412,7 +443,7 @@ const HISTORY_TEXT_CHARS: usize = 60;
 fn list_history(cli: &Cli, json: bool) -> Result<ExitCode> {
     let response = control::send(&socket_path(cli), &Request::History)?;
     if !response.ok {
-        eprintln!("error: {}", response.message);
+        eprintln!("error: {}", text::printable(&response.message));
         return Ok(ExitCode::FAILURE);
     }
     let entries = response
@@ -509,6 +540,12 @@ fn check(cli: &Cli) -> Result<ExitCode> {
                 ""
             },
         );
+        if m.download.as_ref().is_some_and(|d| d.sha256.is_empty()) {
+            warnings.push(format!(
+                "model {} has no sha256 in models.custom, so its download is not verified",
+                m.label
+            ));
+        }
         if !m.is_present() {
             match &m.download {
                 Some(d) if resolved.config.models.auto_download => warnings.push(format!(
@@ -597,6 +634,7 @@ fn check(cli: &Cli) -> Result<ExitCode> {
         }
     }
 
+    warnings.extend(resolved.plain_http_warnings());
     let obsolete = resolved.config.hotkeys.obsolete();
     if !obsolete.is_empty() {
         warnings.push(config::obsolete_options_message(&obsolete));
@@ -614,6 +652,16 @@ fn check(cli: &Cli) -> Result<ExitCode> {
              or move the key to an environment variable (api_key_env)",
             path.display(),
             path.display()
+        ));
+    }
+
+    // The systemd unit reads API keys from this file.
+    let env_file = config::default_config_path().with_file_name("env");
+    if readable_by_others(&env_file) {
+        warnings.push(format!(
+            "{} may hold API keys and other users can read it; run `chmod 600 {}`",
+            env_file.display(),
+            env_file.display()
         ));
     }
 

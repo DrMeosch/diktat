@@ -358,10 +358,17 @@ pub fn read_wav_16k(path: &Path) -> Result<Vec<f32>> {
     Ok(resample(&samples, rate, MODEL_RATE))
 }
 
-/// Write mono f32 samples as 16-bit PCM.
+/// Write mono f32 samples as 16-bit PCM. A new file is readable by its owner
+/// only, as it may hold a recording; an existing one keeps its permissions.
 pub fn write_wav(path: &Path, samples: &[f32], rate: u32) -> Result<()> {
-    let file =
-        std::fs::File::create(path).with_context(|| format!("cannot create {}", path.display()))?;
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .with_context(|| format!("cannot create {}", path.display()))?;
     write_wav_to(file, samples, rate).with_context(|| format!("cannot write {}", path.display()))
 }
 
@@ -1464,6 +1471,16 @@ mod tests {
             let err = format!("{:#}", read_wav_16k(&path).unwrap_err());
             assert!(err.contains("sample rate"), "{err}");
         }
+    }
+
+    #[test]
+    fn a_new_recording_is_readable_by_its_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.wav");
+        write_wav(&path, &[0.0], 16_000).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0, "{mode:o}");
     }
 
     #[test]

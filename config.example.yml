@@ -172,6 +172,7 @@ output:
   auto_submit: off          # off | enter | ctrl_enter
   append_trailing_space: false
   script: null
+  script_timeout_ms: 30000  # a script that takes longer is killed; null = no limit
   # A program the text goes through after clean-up and post-processing,
   # before it is delivered: it gets the text on stdin (with line breaks only
   # under `post_process: {multi_line: true}`, then a final line break) and
@@ -327,7 +328,8 @@ llm:
       # api_key: sk-...             # or, to keep the key out of this file:
       # api_key_env: OPENAI_API_KEY # (for systemd: put OPENAI_API_KEY=... in
       #                             #  ~/.config/diktat/env, mode 600; the
-      #                             #  service reads it as EnvironmentFile)
+      #                             #  service reads it as EnvironmentFile;
+      #                             #  filters and scripts do not get it)
       timeout_secs: 30
       # A key is only sent over https:// or to this machine. Set this to send
       # it over plain http:// to another machine (a trusted local network).

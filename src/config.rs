@@ -384,6 +384,8 @@ pub struct OutputConfig {
     pub append_trailing_space: bool,
     /// Program for `external_script`; receives the text on stdin and the profile name as `$1`.
     pub script: Option<PathBuf>,
+    /// How long `script` may take before it is killed; unset = no limit.
+    pub script_timeout_ms: Option<u64>,
     /// Program the text goes through before it is delivered; unset = none.
     pub filter: Option<FilterConfig>,
     /// Keep the last transcript delivered for `diktat last` (global only).
@@ -405,6 +407,7 @@ impl Default for OutputConfig {
             auto_submit: AutoSubmit::Off,
             append_trailing_space: false,
             script: None,
+            script_timeout_ms: Some(30_000),
             filter: None,
             keep_last: true,
             history: HistoryConfig::default(),
@@ -526,12 +529,22 @@ pub struct OutputOverride {
     pub auto_submit: Option<AutoSubmit>,
     pub append_trailing_space: Option<bool>,
     pub script: Option<PathBuf>,
+    /// Replaces the global limit; `null` turns it off for the profile.
+    #[serde(deserialize_with = "present")]
+    pub script_timeout_ms: Option<Option<u64>>,
     /// Replaces the global filter; `null` turns it off for the profile.
     #[serde(deserialize_with = "present")]
     pub filter: Option<Option<FilterConfig>>,
 }
 
 impl OutputConfig {
+    fn validate_script_timeout(&self) -> Result<()> {
+        if self.script_timeout_ms == Some(0) {
+            bail!("`script_timeout_ms` must be at least 1, or null for no limit");
+        }
+        Ok(())
+    }
+
     pub fn with_override(&self, o: &OutputOverride) -> OutputConfig {
         OutputConfig {
             method: o.method.unwrap_or(self.method),
@@ -545,6 +558,7 @@ impl OutputConfig {
                 .append_trailing_space
                 .unwrap_or(self.append_trailing_space),
             script: o.script.clone().or_else(|| self.script.clone()),
+            script_timeout_ms: o.script_timeout_ms.unwrap_or(self.script_timeout_ms),
             filter: match &o.filter {
                 Some(filter) => filter.clone(),
                 None => self.filter.clone(),
@@ -966,6 +980,15 @@ fn url_host(url: &str) -> Option<String> {
     (!host.is_empty()).then(|| host.to_ascii_lowercase())
 }
 
+/// The other machine an `http://` URL talks to unencrypted; `None` for
+/// `https://` and for this machine.
+pub(crate) fn plain_http_host(url: &str) -> Option<String> {
+    let plain = url
+        .get(..7)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http://"));
+    url_host(url).filter(|host| plain && !is_loopback(host))
+}
+
 /// `localhost`, 127.0.0.0/8 or ::1: traffic that never leaves the machine.
 fn is_loopback(host: &str) -> bool {
     match host.parse::<std::net::IpAddr>() {
@@ -1016,6 +1039,30 @@ pub struct Resolved {
 impl Resolved {
     pub fn profile(&self, name: &str) -> Option<&Profile> {
         self.profiles.iter().find(|p| p.name == name)
+    }
+
+    /// A warning for each profile that sends transcripts to another machine
+    /// unencrypted without `allow_plain_http: true` on its provider.
+    pub fn plain_http_warnings(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        for p in &self.profiles {
+            let Some(pp) = &p.post_process else { continue };
+            let accepted = self
+                .config
+                .llm
+                .providers
+                .get(&pp.provider)
+                .is_some_and(|provider| provider.allow_plain_http);
+            if let Some(host) = plain_http_host(&pp.base_url).filter(|_| !accepted) {
+                warnings.push(format!(
+                    "profile `{}` sends transcripts unencrypted to {host}; use an https:// URL, \
+                     or set `allow_plain_http: true` for provider `{}` if the network to it is \
+                     trusted",
+                    p.name, pp.provider
+                ));
+            }
+        }
+        warnings
     }
 
     /// The output `diktat last` delivers a transcript of `profile` with: the
@@ -1070,6 +1117,7 @@ impl Config {
             filter.validate().context("output.filter")?;
         }
         self.output.history.validate()?;
+        self.output.validate_script_timeout().context("output")?;
 
         let cancel_shortcut = match &self.hotkeys.cancel {
             Some(s) => Some(parse_shortcut(s).context("hotkeys.cancel")?),
@@ -1131,6 +1179,9 @@ impl Config {
                     .validate()
                     .with_context(|| format!("{ctx}: output.filter"))?;
             }
+            output
+                .validate_script_timeout()
+                .with_context(|| format!("{ctx}: output"))?;
             let output = expand_paths(output);
 
             profiles.push(Profile {
@@ -1241,11 +1292,8 @@ impl Config {
         if prompt.trim().is_empty() {
             bail!("prompt is empty");
         }
-        let plain_http = base_url
-            .get(..7)
-            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http://"));
-        if plain_http && api_key.is_some() && !provider.allow_plain_http {
-            if let Some(host) = url_host(&base_url).filter(|h| !is_loopback(h)) {
+        if api_key.is_some() && !provider.allow_plain_http {
+            if let Some(host) = plain_http_host(&base_url) {
                 bail!(
                     "provider `{}` would send its API key and the transcripts unencrypted \
                      to {host}; use an https:// URL, or set `allow_plain_http: true` for the \
@@ -2281,6 +2329,14 @@ profiles:
         assert_eq!(own.timeout_ms, default_filter_timeout_ms());
         assert_eq!(filter("off"), None);
         assert_eq!(resolve(MINIMAL).unwrap().profiles[0].output.filter, None);
+    }
+
+    #[test]
+    fn a_script_timeout_of_zero_is_refused() {
+        let e = error(&format!("output:\n  script_timeout_ms: 0\n{MINIMAL}"));
+        assert!(e.contains("script_timeout_ms") && e.contains("null"), "{e}");
+        let e = error("profiles:\n  a:\n    model: x\n    output: {script_timeout_ms: 0}\n");
+        assert!(e.contains("profile `a`: output"), "{e}");
     }
 
     #[test]

@@ -571,6 +571,38 @@ fn check_warns_about_a_key_other_users_can_read() {
 }
 
 #[test]
+fn an_api_key_env_that_names_no_variable_does_not_stop_the_start() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["\"\"", "NAME=sk-1"] {
+        let llm = format!(
+            "llm:\n  providers:\n    p:\n      base_url: https://llm.test/v1\n      model: m\n      \
+             api_key: sk-1\n      api_key_env: {name}\n"
+        );
+        let config = local_model_config(dir.path(), &llm);
+        assert_succeeded(&diktat(&["-c", &config, "check"]));
+    }
+}
+
+#[test]
+fn check_warns_about_a_key_file_other_users_can_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let config = local_model_config(dir.path(), "");
+    std::fs::create_dir(dir.path().join("diktat")).unwrap();
+    let env_file = write(dir.path(), "diktat/env", "OPENAI_API_KEY=sk-1\n");
+    for (mode, warned) in [(0o644, true), (0o600, false)] {
+        std::fs::set_permissions(&env_file, std::fs::Permissions::from_mode(mode)).unwrap();
+        let o = command(&["-c", &config, "check"])
+            .env("XDG_CONFIG_HOME", dir.path())
+            .output()
+            .unwrap();
+        assert_succeeded(&o);
+        let text = stdout(&o);
+        assert_eq!(text.contains("may hold API keys"), warned, "{text}");
+    }
+}
+
+#[test]
 fn check_names_the_machines_that_receive_transcripts() {
     let dir = tempfile::tempdir().unwrap();
     let path = |host: &str| {
@@ -592,6 +624,29 @@ fn check_names_the_machines_that_receive_transcripts() {
     let o = diktat(&["-c", &path("http://localhost:11434/v1"), "check"]);
     assert_succeeded(&o);
     assert!(!stdout(&o).contains("sends transcripts"), "{}", stdout(&o));
+}
+
+#[test]
+fn check_warns_about_transcripts_sent_unencrypted() {
+    let dir = tempfile::tempdir().unwrap();
+    let check = |url: &str, extra: &str| {
+        let config = format!(
+            "llm:\n  providers:\n    p: {{base_url: '{url}', model: m{extra}}}\n\
+             models:\n  dir: {dir}\n\
+             profiles:\n  a:\n    model: {dir}/a.gguf\n    post_process: {{provider: p}}\n",
+            dir = dir.path().display()
+        );
+        let o = diktat(&["-c", &write(dir.path(), "config.yml", &config), "check"]);
+        assert_succeeded(&o);
+        stdout(&o).contains("sends transcripts unencrypted")
+    };
+    assert!(check("http://192.0.2.1:8080/v1", ""));
+    assert!(!check(
+        "http://192.0.2.1:8080/v1",
+        ", allow_plain_http: true"
+    ));
+    assert!(!check("https://llm.test/v1", ""));
+    assert!(!check("http://localhost:11434/v1", ""));
 }
 
 /// A GGUF model file that takes neither a vocabulary nor a prompt: the voice
@@ -899,6 +954,22 @@ fn configured_models_are_downloaded_verified_listed_and_removed() {
     let o = diktat(&["-c", &config, "models", "remove", "talk-de"]);
     assert!(stdout(&o).contains("removed"), "{}", stdout(&o));
     assert!(!dir.path().join("talk-de").exists());
+}
+
+#[test]
+fn check_warns_about_a_configured_model_without_a_checksum() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = custom_model_config(dir.path(), "https://hf.test", &"0".repeat(64));
+    let warned = |config: &str| {
+        let o = diktat(&["-c", config, "check"]);
+        assert_succeeded(&o);
+        stdout(&o).contains("has no sha256 in models.custom")
+    };
+    assert!(!warned(&config));
+    let text = std::fs::read_to_string(&config)
+        .unwrap()
+        .replace("model: talk-de", "model: talk-de:F16");
+    assert!(warned(&write(dir.path(), "f16.yml", &text)));
 }
 
 #[test]
