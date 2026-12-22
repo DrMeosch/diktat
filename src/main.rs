@@ -218,7 +218,19 @@ fn load_config(cli: &Cli) -> Result<Resolved> {
     // Unknown model names are configuration errors too.
     daemon::resolve_models(&resolved)
         .with_context(|| format!("in {}", config_path(cli).display()))?;
+    forget_api_keys(&resolved);
     Ok(resolved)
+}
+
+/// Take the API keys out of the environment, which every program diktat
+/// starts (a filter, a script, xdotool, wpctl) would inherit; `resolved`
+/// holds them now. Call it before any thread is started.
+fn forget_api_keys(resolved: &Resolved) {
+    for provider in resolved.config.llm.providers.values() {
+        if let Some(var) = &provider.api_key_env {
+            std::env::remove_var(var);
+        }
+    }
 }
 
 /// The validated configuration; the profiles' models are not looked up.

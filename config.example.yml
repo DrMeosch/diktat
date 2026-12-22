@@ -327,7 +327,8 @@ llm:
       # api_key: sk-...             # or, to keep the key out of this file:
       # api_key_env: OPENAI_API_KEY # (for systemd: put OPENAI_API_KEY=... in
       #                             #  ~/.config/diktat/env, mode 600; the
-      #                             #  service reads it as EnvironmentFile)
+      #                             #  service reads it as EnvironmentFile;
+      #                             #  filters and scripts do not get it)
       timeout_secs: 30
       # A key is only sent over https:// or to this machine. Set this to send
       # it over plain http:// to another machine (a trusted local network).

@@ -440,7 +440,8 @@ before the output, in the order the dictations were made. `command` is the
 program and its arguments, run without a shell; the program is a path
 (absolute or `~/...`) or a name looked up on `PATH`. The text arrives with a
 trailing line break, and stdin is closed after it. The program runs
-with diktat's environment plus `DIKTAT_PROFILE`, the profile's name; what it
+with diktat's environment, without the variables `api_key_env` names, plus
+`DIKTAT_PROFILE`, the profile's name; what it
 writes to stderr goes to diktat's log. Its output is typed as one line without
 control characters, like an LLM reply; `post_process: {multi_line: true}`
 keeps its line breaks.
