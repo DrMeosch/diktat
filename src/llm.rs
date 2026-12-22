@@ -100,11 +100,15 @@ pub struct HttpLlm;
 
 impl PostProcessor for HttpLlm {
     fn post_process(&self, spec: &PostProcessSpec, transcript: &str) -> Result<String> {
-        let agent: ureq::Agent = ureq::Agent::config_builder()
+        let mut config = ureq::Agent::config_builder()
             .timeout_global(Some(spec.timeout))
-            .http_status_as_error(false)
-            .build()
-            .into();
+            .http_status_as_error(false);
+        // ureq takes a proxy from the environment, also for this machine.
+        // Traffic to a local endpoint must never leave it.
+        if spec.remote_host().is_none() {
+            config = config.proxy(None);
+        }
+        let agent: ureq::Agent = config.build().into();
         let url = endpoint(&spec.base_url);
         let mut request = agent.post(&url).header("Content-Type", "application/json");
         if let Some(key) = &spec.api_key {

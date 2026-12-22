@@ -403,6 +403,9 @@ Works with any OpenAI-compatible `/chat/completions` endpoint. If the request
 fails or times out, or the reply is far longer than the transcript, the raw
 transcript is used. The reply is typed as one line without control characters;
 `post_process: {multi_line: true}` keeps its line breaks.
+Providers on this machine are never reached through a proxy. Other hosts use
+the proxy from the environment (`http_proxy`, `https_proxy`, ...); it sees the
+API key and transcripts sent to a remote `http://` provider.
 
 A provider with an API key is used only over `https://` or on this machine.
 For plain `http://` to another machine, which sends the key and the

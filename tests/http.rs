@@ -122,6 +122,37 @@ fn llm_unreachable_server_is_an_error() {
     assert!(format!("{err:#}").contains("request to"), "{err:#}");
 }
 
+#[test]
+fn llm_requests_to_this_machine_never_use_a_proxy() {
+    const CHILD: &str = "DIKTAT_TEST_PROXY_CHILD";
+    // TEST-NET-1: another machine, reached only through the proxy.
+    const REMOTE: &str = "192.0.2.1";
+    if let Ok(local) = std::env::var(CHILD) {
+        HttpLlm.post_process(&spec(&local), "local words").unwrap();
+        // The test proxy opens no tunnel, so this one fails.
+        let remote = spec(&format!("https://{REMOTE}/v1"));
+        assert!(HttpLlm.post_process(&remote, "t").is_err());
+        return;
+    }
+    let (url, seen) = serve(|_| Reply::json(200, r#"{"choices":[{"message":{"content":"x"}}]}"#));
+    let (proxy, proxied) = serve(|_| Reply::bytes(200, b""));
+    // The proxy comes from the environment, which parallel tests share.
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+    child.args(["--exact", "llm_requests_to_this_machine_never_use_a_proxy"]);
+    for name in ["NO_PROXY", "ALL_PROXY", "HTTPS_PROXY", "HTTP_PROXY"] {
+        child.env_remove(name).env_remove(name.to_lowercase());
+    }
+    child.env("http_proxy", proxy);
+    child.env(CHILD, url.replace("127.0.0.1", "localhost"));
+    let output = child.output().unwrap();
+
+    let proxied: Vec<String> = proxied.try_iter().map(|r| r.path).collect();
+    assert_eq!(proxied, [format!("{REMOTE}:443")]);
+    assert!(output.status.success(), "{output:?}");
+    let request = seen.try_recv().unwrap();
+    assert!(request.body.contains("local words"), "{}", request.body);
+}
+
 fn payload() -> Vec<u8> {
     (0..300_000u32).map(|i| (i * 31 % 251) as u8).collect()
 }
