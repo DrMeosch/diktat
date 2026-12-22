@@ -642,11 +642,13 @@ fn silenced_default_source() -> Option<SilencedSource> {
     })
 }
 
-/// Whether ALSA's default control is a sound server's that does not answer:
-/// the error of the PulseAudio plugin and that of pipewire-alsa.
-fn sound_server_gone() -> bool {
-    alsa::Ctl::new("default", false)
-        .is_err_and(|e| [libc::ECONNREFUSED, libc::EHOSTDOWN].contains(&e.errno()))
+/// Whether `device` records from a sound server that does not answer: the
+/// error of the PulseAudio plugin and that of pipewire-alsa on ALSA's default
+/// control.
+fn sound_server_gone(device: &cpal::Device) -> bool {
+    records_server_default(device)
+        && alsa::Ctl::new("default", false)
+            .is_err_and(|e| [libc::ECONNREFUSED, libc::EHOSTDOWN].contains(&e.errno()))
 }
 
 /// Whether `device` records from the sound server's default source.
@@ -793,8 +795,15 @@ fn is_absent(kind: cpal::ErrorKind) -> bool {
     )
 }
 
-/// Why a microphone that is there cannot be opened, in words.
-fn open_failure(e: &cpal::Error) -> String {
+/// Why a microphone that is there cannot be opened, in words;
+/// `server_gone` when it records from a sound server that does not answer.
+fn open_failure(e: &cpal::Error, server_gone: bool) -> String {
+    if server_gone {
+        return format!(
+            "the sound server does not answer; see whether it runs with `wpctl status` \
+             or `pactl info`, and start it again: {e}"
+        );
+    }
     match e.kind() {
         cpal::ErrorKind::DeviceBusy => {
             "it is busy: another program (such as the sound server) holds it".to_string()
@@ -820,6 +829,7 @@ fn find_input_in<D, C, I>(
     name: impl Fn(&D) -> String,
     mut open: impl FnMut(&D) -> std::result::Result<C, cpal::Error>,
     default: impl FnOnce() -> Option<D>,
+    server_gone: impl FnOnce(&D) -> bool,
 ) -> Result<FoundInput<D, C>>
 where
     I: IntoIterator<Item = D>,
@@ -850,14 +860,14 @@ where
                 log::debug!("microphone `{found}` is not there: {e}")
             }
             Err(e) => {
-                unusable.get_or_insert((found, e));
+                unusable.get_or_insert((device, found, e));
             }
         }
     }
-    if let Some((found, e)) = unusable {
+    if let Some((device, found, e)) = unusable {
         bail!(
             "the microphone `{found}` (audio.input_device: {wanted}) cannot be opened: {}",
-            open_failure(&e)
+            open_failure(&e, server_gone(&device))
         );
     }
     let device = default().ok_or_else(|| {
@@ -890,6 +900,7 @@ fn find_input(
         device_name,
         |device| device.default_input_config(),
         || host.default_input_device(),
+        sound_server_gone,
     )
 }
 
@@ -1036,14 +1047,11 @@ fn start_capture(
     }
     let supported = match config {
         Some(config) => config,
-        None => device.default_input_config().with_context(|| {
-            if records_server_default(device) && sound_server_gone() {
-                format!(
-                    "microphone `{name}`: the sound server does not answer; see whether it \
-                     runs with `wpctl status` or `pactl info`, and start it again"
-                )
+        None => device.default_input_config().map_err(|e| {
+            if sound_server_gone(device) {
+                anyhow!("microphone `{name}`: {}", open_failure(&e, true))
             } else {
-                "cannot query microphone configuration".to_string()
+                anyhow::Error::new(e).context("cannot query microphone configuration")
             }
         })?,
     };
@@ -1747,6 +1755,7 @@ mod tests {
                 d.opens.map_err(cpal::Error::from)
             },
             || default.map(there),
+            |_| false,
         );
         (found, opened.into_inner())
     }
@@ -1844,6 +1853,27 @@ mod tests {
     }
 
     #[test]
+    fn a_configured_microphone_of_a_sound_server_that_does_not_answer_says_so() {
+        for (server_gone, says_so) in [(true, true), (false, false)] {
+            let found = find_input_in(
+                Some("pulse"),
+                || Ok([failing("pulse", cpal::ErrorKind::BackendError)]),
+                |d: &FakeDevice| d.name.to_string(),
+                |d| d.opens.map_err(cpal::Error::from),
+                || None,
+                |_| server_gone,
+            );
+            let err = format!("{:#}", found.err().expect("an error"));
+            assert_eq!(
+                err.contains("the sound server does not answer"),
+                says_so,
+                "{err}"
+            );
+            assert!(err.contains("unclassified error"), "{err}");
+        }
+    }
+
+    #[test]
     fn the_first_matching_microphone_that_opens_is_used() {
         // ALSA lists a card under several names; the first that opens wins,
         // as before a missing microphone fell back.
@@ -1899,6 +1929,7 @@ mod tests {
             |d: &FakeDevice| d.name.to_string(),
             |_| Ok::<(), cpal::Error>(()),
             || Some(there("Default Audio Device")),
+            |_| false,
         );
         assert!(found.is_err());
     }

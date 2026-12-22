@@ -1046,6 +1046,23 @@ for plugin in pipewire pulse; do
         fail "$plugin: record did not say that the sound server does not answer"
     fi
     cat "$work/gone-$plugin.txt"
+    # The same for that sound server's device set as the microphone.
+    case $plugin in
+        pipewire) server_device="PipeWire Sound Server" ;;
+        pulse) server_device="PulseAudio Sound Server" ;;
+    esac
+    cp "$config" "$work/config-base.yml"
+    sed "s/^audio:\$/audio:\n  input_device: $server_device/" "$work/config-base.yml" >"$config"
+    if run timeout 20 "$bin" record "$work/gone.wav" --secs 1 >"$work/gone-$plugin-configured.txt" 2>&1; then
+        fail "$plugin: record recorded from the configured device without a sound server"
+    elif grep -F "(audio.input_device: $server_device) cannot be opened: the sound server does not answer" \
+        "$work/gone-$plugin-configured.txt" >/dev/null; then
+        pass "$plugin: record said that the configured device's sound server does not answer"
+    else
+        fail "$plugin: record did not say that the configured device's sound server does not answer"
+    fi
+    cat "$work/gone-$plugin-configured.txt"
+    mv "$work/config-base.yml" "$config"
 done
 rm "$HOME/.asoundrc"
 
