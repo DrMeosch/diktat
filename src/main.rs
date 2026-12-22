@@ -611,6 +611,7 @@ fn check(cli: &Cli) -> Result<ExitCode> {
         }
     }
 
+    warnings.extend(resolved.plain_http_warnings());
     let obsolete = resolved.config.hotkeys.obsolete();
     if !obsolete.is_empty() {
         warnings.push(config::obsolete_options_message(&obsolete));

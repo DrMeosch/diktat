@@ -402,7 +402,9 @@ transcript is used. The reply is typed as one line without control characters;
 
 A provider with an API key is used only over `https://` or on this machine.
 For plain `http://` to another machine, which sends the key and the
-transcripts unencrypted, set `allow_plain_http: true` on the provider.
+transcripts unencrypted, set `allow_plain_http: true` on the provider. A
+provider without a key is used over plain `http://` too, but the log and
+`diktat check` warn about it unless `allow_plain_http` is set.
 
 ### Text filter
 

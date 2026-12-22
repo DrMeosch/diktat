@@ -594,6 +594,29 @@ fn check_names_the_machines_that_receive_transcripts() {
     assert!(!stdout(&o).contains("sends transcripts"), "{}", stdout(&o));
 }
 
+#[test]
+fn check_warns_about_transcripts_sent_unencrypted() {
+    let dir = tempfile::tempdir().unwrap();
+    let check = |url: &str, extra: &str| {
+        let config = format!(
+            "llm:\n  providers:\n    p: {{base_url: '{url}', model: m{extra}}}\n\
+             models:\n  dir: {dir}\n\
+             profiles:\n  a:\n    model: {dir}/a.gguf\n    post_process: {{provider: p}}\n",
+            dir = dir.path().display()
+        );
+        let o = diktat(&["-c", &write(dir.path(), "config.yml", &config), "check"]);
+        assert_succeeded(&o);
+        stdout(&o).contains("sends transcripts unencrypted")
+    };
+    assert!(check("http://192.0.2.1:8080/v1", ""));
+    assert!(!check(
+        "http://192.0.2.1:8080/v1",
+        ", allow_plain_http: true"
+    ));
+    assert!(!check("https://llm.test/v1", ""));
+    assert!(!check("http://localhost:11434/v1", ""));
+}
+
 /// A GGUF model file that takes neither a vocabulary nor a prompt: the voice
 /// activity model shipped in `assets/`, whatever its name.
 fn model_without_vocabulary() -> std::path::PathBuf {

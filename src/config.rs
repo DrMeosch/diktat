@@ -966,6 +966,15 @@ fn url_host(url: &str) -> Option<String> {
     (!host.is_empty()).then(|| host.to_ascii_lowercase())
 }
 
+/// The other machine an `http://` URL talks to unencrypted; `None` for
+/// `https://` and for this machine.
+pub(crate) fn plain_http_host(url: &str) -> Option<String> {
+    let plain = url
+        .get(..7)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http://"));
+    url_host(url).filter(|host| plain && !is_loopback(host))
+}
+
 /// `localhost`, 127.0.0.0/8 or ::1: traffic that never leaves the machine.
 fn is_loopback(host: &str) -> bool {
     match host.parse::<std::net::IpAddr>() {
@@ -1016,6 +1025,30 @@ pub struct Resolved {
 impl Resolved {
     pub fn profile(&self, name: &str) -> Option<&Profile> {
         self.profiles.iter().find(|p| p.name == name)
+    }
+
+    /// A warning for each profile that sends transcripts to another machine
+    /// unencrypted without `allow_plain_http: true` on its provider.
+    pub fn plain_http_warnings(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        for p in &self.profiles {
+            let Some(pp) = &p.post_process else { continue };
+            let accepted = self
+                .config
+                .llm
+                .providers
+                .get(&pp.provider)
+                .is_some_and(|provider| provider.allow_plain_http);
+            if let Some(host) = plain_http_host(&pp.base_url).filter(|_| !accepted) {
+                warnings.push(format!(
+                    "profile `{}` sends transcripts unencrypted to {host}; use an https:// URL, \
+                     or set `allow_plain_http: true` for provider `{}` if the network to it is \
+                     trusted",
+                    p.name, pp.provider
+                ));
+            }
+        }
+        warnings
     }
 
     /// The output `diktat last` delivers a transcript of `profile` with: the
@@ -1241,11 +1274,8 @@ impl Config {
         if prompt.trim().is_empty() {
             bail!("prompt is empty");
         }
-        let plain_http = base_url
-            .get(..7)
-            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http://"));
-        if plain_http && api_key.is_some() && !provider.allow_plain_http {
-            if let Some(host) = url_host(&base_url).filter(|h| !is_loopback(h)) {
+        if api_key.is_some() && !provider.allow_plain_http {
+            if let Some(host) = plain_http_host(&base_url) {
                 bail!(
                     "provider `{}` would send its API key and the transcripts unencrypted \
                      to {host}; use an https:// URL, or set `allow_plain_http: true` for the \
