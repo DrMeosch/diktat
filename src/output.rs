@@ -25,10 +25,14 @@ pub trait ClipboardAccess {
     /// history tools not to keep (a password from a password manager).
     fn holds_secret(&mut self) -> bool;
     fn set(&mut self, text: &str) -> Result<()>;
+    /// Like `set`, marked so that clipboard history tools do not keep it.
+    fn set_transient(&mut self, text: &str) -> Result<()>;
     /// Empty the clipboard.
     fn clear(&mut self) -> Result<()>;
     /// X11 PRIMARY selection (what Shift+Insert pastes in many terminals).
     fn set_primary(&mut self, text: &str) -> Result<()>;
+    /// Empty the PRIMARY selection.
+    fn clear_primary(&mut self) -> Result<()>;
 }
 
 /// Runs real programs.
@@ -123,8 +127,26 @@ impl ClipboardAccess for X11Clipboard {
         self.open()?
             .set()
             .clipboard(LinuxClipboardKind::Primary)
+            .exclude_from_history()
             .text(text.to_string())
             .map_err(|e| anyhow!("cannot set the PRIMARY selection: {e}"))
+    }
+
+    fn set_transient(&mut self, text: &str) -> Result<()> {
+        use arboard::SetExtLinux;
+        self.open()?
+            .set()
+            .exclude_from_history()
+            .text(text.to_string())
+            .map_err(|e| anyhow!("cannot set the clipboard: {e}"))
+    }
+
+    fn clear_primary(&mut self) -> Result<()> {
+        use arboard::{ClearExtLinux, LinuxClipboardKind};
+        self.open()?
+            .clear_with()
+            .clipboard(LinuxClipboardKind::Primary)
+            .map_err(|e| anyhow!("cannot clear the PRIMARY selection: {e}"))
     }
 }
 
@@ -244,7 +266,11 @@ impl<R: CommandRunner, C: ClipboardAccess> DesktopSink<R, C> {
         } else {
             None
         };
-        self.clipboard.set(text)?;
+        if restore {
+            self.clipboard.set_transient(text)?;
+        } else {
+            self.clipboard.set(text)?;
+        }
         if cfg.method == OutputMethod::ShiftInsert {
             if let Err(e) = self.clipboard.set_primary(text) {
                 log::warn!("{e:#}");
@@ -256,13 +282,23 @@ impl<R: CommandRunner, C: ClipboardAccess> DesktopSink<R, C> {
             // The target application reads the clipboard when it handles the
             // key press, so the old content must not come back too early.
             (self.sleep)(Duration::from_millis(cfg.paste_delay_after_ms));
-            if secret {
-                if let Err(e) = self.clipboard.clear() {
-                    log::warn!("{e:#}");
+            match previous {
+                Some(previous) => {
+                    if let Err(e) = self.clipboard.set(&previous) {
+                        log::warn!("cannot restore the clipboard: {e:#}");
+                    }
                 }
-            } else if let Some(previous) = previous {
-                if let Err(e) = self.clipboard.set(&previous) {
-                    log::warn!("cannot restore the clipboard: {e:#}");
+                // A secret, nothing, or no text (an image): the dictation
+                // must not stay on the clipboard.
+                None => {
+                    if let Err(e) = self.clipboard.clear() {
+                        log::warn!("{e:#}");
+                    }
+                }
+            }
+            if cfg.method == OutputMethod::ShiftInsert {
+                if let Err(e) = self.clipboard.clear_primary() {
+                    log::warn!("{e:#}");
                 }
             }
         } else {
@@ -380,6 +416,13 @@ mod tests {
             self.content = Some(text.to_string());
             Ok(())
         }
+        fn set_transient(&mut self, text: &str) -> Result<()> {
+            self.set(text)
+        }
+        fn clear_primary(&mut self) -> Result<()> {
+            self.log.lock().unwrap().push("primary cleared".into());
+            Ok(())
+        }
         fn set_primary(&mut self, text: &str) -> Result<()> {
             if self.fail_primary {
                 bail!("cannot set the PRIMARY selection");
@@ -487,10 +530,11 @@ mod tests {
     }
 
     #[test]
-    fn nothing_to_restore_when_clipboard_was_empty() {
+    fn the_dictation_does_not_stay_on_a_clipboard_that_was_empty() {
         let (mut s, log) = sink(None);
         s.emit("new", &cfg(OutputMethod::CtrlV), "fast").unwrap();
-        assert_eq!(lines(&log).last().unwrap(), "sleep 500");
+        assert_eq!(lines(&log).last().unwrap(), "clipboard cleared");
+        assert_eq!(s.clipboard.content, None);
     }
 
     #[test]
@@ -502,6 +546,7 @@ mod tests {
         assert_eq!(l[0], "clipboard=x");
         assert_eq!(l[1], "primary=x");
         assert!(l.contains(&"run xdotool key --clearmodifiers shift+Insert".to_string()));
+        assert_eq!(l.last().unwrap(), "primary cleared");
     }
 
     #[test]

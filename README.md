@@ -274,8 +274,10 @@ clipboard text unless `clipboard: keep`. `auto_submit: enter` presses Enter
 afterwards.
 
 Paste methods pass the text through the clipboard, so clipboard history tools
-(Klipper, CopyQ, GPaste, ...) see every dictation; use `direct` for sensitive
-text. A password that a password manager put on the clipboard is not restored
+(Klipper, CopyQ, GPaste, ...) can see every dictation. With `clipboard:
+restore` it is marked like a password, which tools that honour the mark do not
+keep, and it does not stay on the clipboard: without a previous text to
+restore the clipboard is emptied. Use `direct` for sensitive text. A password that a password manager put on the clipboard is not restored
 as ordinary text; the clipboard is emptied after the paste instead.
 
 `diktat last` delivers the last transcript again, for example into the right
