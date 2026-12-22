@@ -8,10 +8,11 @@
 # What is real: the binary, PipeWire with WirePlumber and pipewire-pulse in a
 # private session, the ALSA default device of pipewire-alsa and of the ALSA
 # PulseAudio plugin (the two ways the ALSA default reaches PipeWire), the mute
-# switch and volume of the default source as wpctl sets them, the ALSA JACK
-# plugin that `diktat devices` loads, `diktat record`, `diktat check`,
-# dictation through the daemon with the external-script output, the answer
-# of `diktat start` when the recording cannot start, the desktop
+# switch and volume of the default source as wpctl sets them, a sound server
+# without a default source (its session manager stopped) and one that is
+# gone, the ALSA JACK plugin that `diktat devices` loads, `diktat record`,
+# `diktat check`, dictation through the daemon with the external-script
+# output, the answer of `diktat start` when the recording cannot start, the desktop
 # notifications on the session bus, the fallback to the default microphone
 # while the configured one is not plugged in and its use once it is, and the
 # sound output muted while recording (`audio.mute_output`) as wpctl reports
@@ -87,6 +88,7 @@ daemon_pid=
 dbus_pid=
 notifications_pid=
 capture_pid=
+session_manager_pid=
 server_pids=()
 failures=0
 
@@ -102,7 +104,7 @@ cleanup() {
         kill -TERM "$daemon_pid" 2>/dev/null || true
         wait "$daemon_pid" 2>/dev/null || true
     fi
-    for pid in $capture_pid "${server_pids[@]}" $notifications_pid; do
+    for pid in $capture_pid $session_manager_pid "${server_pids[@]}" $notifications_pid; do
         kill "$pid" 2>/dev/null || true
         wait "$pid" 2>/dev/null || true
     done
@@ -259,6 +261,64 @@ notified_count() { notifications "$1" | wc -l; }
 notified_at_least() { [ "$(notified_count "$1")" -ge "$2" ]; }
 notified_awaits() { await notified_at_least "$1" "$2"; }
 
+# The session manager picks the default source; without it there is none.
+start_session_manager() {
+    wireplumber >>"$work/wireplumber.log" 2>&1 &
+    session_manager_pid=$!
+}
+stop_session_manager() {
+    kill "$session_manager_pid" 2>/dev/null || true
+    wait "$session_manager_pid" 2>/dev/null || true
+    session_manager_pid=
+    await no_default_source || { fail "there still is a default source"; exit 1; }
+}
+# wpctl exits with status 0 even without one, so read what it prints.
+has_default_source() { wpctl get-volume @DEFAULT_AUDIO_SOURCE@ 2>/dev/null | grep '^Volume:' >/dev/null; }
+no_default_source() { ! has_default_source; }
+default_source_is() { [ "$(pactl get-default-source)" = "$1" ]; }
+# Wait until diktat_mic is the default source for both kinds of clients.
+await_default_source() {
+    await default_source_is diktat_mic || { fail "diktat_mic is not the default source"; exit 1; }
+    await has_default_source || { fail "WirePlumber has no default source"; exit 1; }
+}
+# PipeWire, WirePlumber and pipewire-pulse with the test's devices.
+start_sound_server() {
+    pipewire >>"$work/pipewire.log" 2>&1 &
+    server_pids+=($!)
+    # The socket file exists before PipeWire accepts connections, and a
+    # WirePlumber started in between gives up with "Failed to connect to PipeWire".
+    await wpctl status || { fail "PipeWire did not start"; exit 1; }
+    start_session_manager
+    pipewire-pulse >>"$work/pipewire-pulse.log" 2>&1 &
+    server_pids+=($!)
+    await pactl info || { fail "pipewire-pulse did not start"; exit 1; }
+    # Tones go to diktat_out. What is played into diktat_room, diktat_mic records;
+    # the monitor of diktat_quiet, which nothing plays into, is digital silence.
+    run pactl load-module module-null-sink sink_name=diktat_out >/dev/null
+    run pactl load-module module-null-sink sink_name=diktat_room >/dev/null
+    run pactl load-module module-null-sink sink_name=diktat_quiet >/dev/null
+    run pactl load-module module-remap-source master=diktat_room.monitor source_name=diktat_mic \
+        source_properties=device.description=diktat-mic >/dev/null
+    run pactl set-default-sink diktat_out
+    run pactl set-default-source diktat_mic
+    await_default_source
+}
+# All but the session manager, which stop_session_manager stops.
+stop_servers() {
+    local pid
+    for pid in "${server_pids[@]}"; do
+        kill "$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
+    done
+    server_pids=()
+}
+# After stop_session_manager. A WirePlumber started again on the running
+# PipeWire may link no new stream, which then records nothing.
+restart_sound_server() {
+    stop_servers
+    start_sound_server
+}
+
 # Start the daemon and wait until it answers.
 start_daemon() {
     printf '$ %s\n' "$bin run --debug &"
@@ -303,28 +363,7 @@ cat >"$work/session-bus.conf" <<EOF
 EOF
 dbus_pid=$(dbus-daemon --config-file="$work/session-bus.conf" --fork --print-pid)
 export DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus
-pipewire >"$work/pipewire.log" 2>&1 &
-server_pids+=($!)
-# The socket file exists before PipeWire accepts connections, and a
-# WirePlumber started in between gives up with "Failed to connect to PipeWire".
-await wpctl status || { fail "PipeWire did not start"; exit 1; }
-wireplumber >"$work/wireplumber.log" 2>&1 &
-server_pids+=($!)
-pipewire-pulse >"$work/pipewire-pulse.log" 2>&1 &
-server_pids+=($!)
-await pactl info || { fail "pipewire-pulse did not start"; exit 1; }
-# Tones go to diktat_out. What is played into diktat_room, diktat_mic records;
-# the monitor of diktat_quiet, which nothing plays into, is digital silence.
-run pactl load-module module-null-sink sink_name=diktat_out >/dev/null
-run pactl load-module module-null-sink sink_name=diktat_room >/dev/null
-run pactl load-module module-null-sink sink_name=diktat_quiet >/dev/null
-run pactl load-module module-remap-source master=diktat_room.monitor source_name=diktat_mic \
-    source_properties=device.description=diktat-mic >/dev/null
-run pactl set-default-sink diktat_out
-run pactl set-default-source diktat_mic
-default_source_is() { [ "$(pactl get-default-source)" = "$1" ]; }
-await default_source_is diktat_mic || { fail "diktat_mic is not the default source"; exit 1; }
-await wpctl get-volume @DEFAULT_AUDIO_SOURCE@ || { fail "WirePlumber has no default source"; exit 1; }
+start_sound_server
 run pactl info | grep -E '^(Server Name|Default (Sink|Source))' || true
 run wpctl get-volume @DEFAULT_AUDIO_SOURCE@
 
@@ -445,7 +484,49 @@ microphone_checks() {
     else
         fail "check did not warn about the digital silence"
     fi
+
+    step "$how: a virtual default source"
+    # pipewire-alsa does not know the volume of a virtual source (a noise filter, say).
+    local virtual
+    virtual=$(pactl load-module module-null-sink media.class=Audio/Source/Virtual sink_name=diktat_virtual)
+    run pactl set-default-source diktat_virtual
+    await default_source_is diktat_virtual || fail "the virtual source is not the default source"
+    if run timeout 20 "$bin" record "$log/virtual.wav" --secs 1 >"$log/virtual.txt" 2>&1; then
+        pass "record recorded from a virtual source"
+    else
+        fail "record refused a virtual source"
+    fi
+    cat "$log/virtual.txt"
     run pactl set-default-source diktat_mic
+    run pactl unload-module "$virtual"
+    await_default_source
+
+    step "$how: no default source"
+    stop_session_manager
+    # A stream without a source can wait forever, so each run has a time limit.
+    if run timeout 20 "$bin" record "$log/missing.wav" --secs 1 >"$log/missing.txt" 2>&1; then
+        fail "record recorded without a default source"
+    elif grep -F "error: microphone \`$mic\`: $server has no default source, so there is no microphone to record from; look for yours in \`wpctl status\`" "$log/missing.txt" >/dev/null &&
+        ! grep -F 'volume' "$log/missing.txt" >/dev/null; then
+        pass "record said that there is no default source and what to look at"
+    else
+        fail "record did not say that there is no default source"
+    fi
+    cat "$log/missing.txt"
+    run timeout 20 "$bin" check >"$log/check-missing.txt" 2>&1 || true
+    cat "$log/check-missing.txt"
+    if grep -F "warning: microphone \`$mic\`: $server has no default source" "$log/check-missing.txt" >/dev/null; then
+        pass "check warned that there is no default source"
+    else
+        fail "check did not warn that there is no default source"
+    fi
+    # The commands the message names work in this state.
+    if run wpctl status >/dev/null && run pactl list short sources | grep -F diktat_mic >/dev/null; then
+        pass "wpctl status and pactl list short sources work without a default source"
+    else
+        fail "wpctl status or pactl list short sources do not work without a default source"
+    fi
+    restart_sound_server
 }
 
 # ---------------------------------------------------------------------------
@@ -634,6 +715,42 @@ step "shutdown"
 run kill -TERM "$daemon_pid"
 wait "$daemon_pid" || fail "the daemon exited with status $?"
 daemon_pid=
+
+# ---------------------------------------------------------------------------
+step "daemon, started without a default source"
+# ---------------------------------------------------------------------------
+start_notification_service
+stop_session_manager
+start_daemon
+no_source="microphone \`$mic\`: PipeWire has no default source, so there is no microphone to record from"
+if grep -F "$no_source" "$daemon_log" | grep -F "until then dictation cannot record" >/dev/null &&
+    notified_awaits "No microphone" 1 && notifications "No microphone" | grep -F "$no_source" >/dev/null; then
+    pass "the daemon and the desktop said at the start that there is no default source"
+else
+    fail "the daemon or the desktop did not say at the start that there is no default source"
+fi
+refused_before=$(notified_count "Cannot record (dictate)")
+if run timeout 20 "$bin" start dictate >"$work/start-missing.txt" 2>&1; then
+    fail "start succeeded without a default source"
+elif grep -F "error: cannot record: $no_source" "$work/start-missing.txt" >/dev/null &&
+    notified_awaits "Cannot record (dictate)" $((refused_before + 1)) &&
+    notifications "Cannot record (dictate)" | tail -n 1 | grep -F "$no_source" >/dev/null; then
+    pass "start and the desktop said that there is no default source"
+else
+    fail "start or the desktop did not say that there is no default source"
+fi
+cat "$work/start-missing.txt"
+restart_sound_server
+if run "$bin" start dictate && [ "$(status_field state)" = recording ]; then
+    pass "the daemon records once there is a default source again, without a restart"
+else
+    fail "the daemon does not record although there is a default source again"
+fi
+run "$bin" cancel
+run kill -TERM "$daemon_pid"
+wait "$daemon_pid" || fail "the daemon exited with status $?"
+daemon_pid=
+stop_notification_service
 
 # ---------------------------------------------------------------------------
 step "a configured microphone that is not plugged in"
@@ -921,6 +1038,41 @@ fi
 run kill -TERM "$daemon_pid"
 wait "$daemon_pid" || fail "the daemon exited with status $?"
 daemon_pid=
+
+# ---------------------------------------------------------------------------
+step "the sound server gone"
+# ---------------------------------------------------------------------------
+stop_session_manager
+stop_servers
+for plugin in pipewire pulse; do
+    printf '%s.!default { type %s }\n' pcm "$plugin" ctl "$plugin" >"$HOME/.asoundrc"
+    if run timeout 20 "$bin" record "$work/gone.wav" --secs 1 >"$work/gone-$plugin.txt" 2>&1; then
+        fail "$plugin: record recorded without a sound server"
+    elif grep -F "error: microphone \`$mic\`: the sound server does not answer" "$work/gone-$plugin.txt" >/dev/null; then
+        pass "$plugin: record said that the sound server does not answer"
+    else
+        fail "$plugin: record did not say that the sound server does not answer"
+    fi
+    cat "$work/gone-$plugin.txt"
+    # The same for that sound server's device set as the microphone.
+    case $plugin in
+        pipewire) server_device="PipeWire Sound Server" ;;
+        pulse) server_device="PulseAudio Sound Server" ;;
+    esac
+    cp "$config" "$work/config-base.yml"
+    sed "s/^audio:\$/audio:\n  input_device: $server_device/" "$work/config-base.yml" >"$config"
+    if run timeout 20 "$bin" record "$work/gone.wav" --secs 1 >"$work/gone-$plugin-configured.txt" 2>&1; then
+        fail "$plugin: record recorded from the configured device without a sound server"
+    elif grep -F "(audio.input_device: $server_device) cannot be opened: the sound server does not answer" \
+        "$work/gone-$plugin-configured.txt" >/dev/null; then
+        pass "$plugin: record said that the configured device's sound server does not answer"
+    else
+        fail "$plugin: record did not say that the configured device's sound server does not answer"
+    fi
+    cat "$work/gone-$plugin-configured.txt"
+    mv "$work/config-base.yml" "$config"
+done
+rm "$HOME/.asoundrc"
 
 step "daemon log"
 cat "$daemon_log"

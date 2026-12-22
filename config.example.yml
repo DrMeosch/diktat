@@ -87,8 +87,8 @@ audio:
   # sound server's default source). While the configured microphone is not
   # plugged in, the default one records instead, with a warning; one that is
   # there but busy or not permitted is an error. A recording from a default
-  # source that is muted or at volume 0 is refused with the command that fixes
-  # it, and one that delivers only digital silence is reported instead of
+  # source that is missing, muted or at volume 0 is refused with what to do
+  # about it, and one that delivers only digital silence is reported instead of
   # transcribed.
   input_device: null
   max_recording_secs: 300   # a recording is stopped and transcribed after this long

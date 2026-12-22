@@ -524,29 +524,44 @@ fn quiet_jack() {
 /// The ALSA devices that record from the sound server's default source.
 const SERVER_DEFAULT_PCMS: [&str; 3] = ["default", "pipewire", "pulse"];
 
-/// Why the sound server's default source records only silence, as the
-/// server reports it.
+/// Why nothing can be recorded from the sound server's default source, as
+/// the server reports it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SourceSilenced {
     Muted,
     ZeroVolume,
+    /// The server has no default source: no microphone, or no session
+    /// manager that picks one.
+    Missing,
 }
 
 impl SourceSilenced {
-    /// From the capture switches (on = not muted) and volumes of the source's
-    /// channels; `None` when it records.
-    fn from_mixer(switches: &[bool], volumes: &[i64], min_volume: i64) -> Option<SourceSilenced> {
-        if !switches.is_empty() && switches.iter().all(|on| !on) {
-            Some(SourceSilenced::Muted)
-        } else if !volumes.is_empty() && volumes.iter().all(|v| *v <= min_volume) {
-            Some(SourceSilenced::ZeroVolume)
-        } else {
-            None
+    /// From the values of the capture switch (0 = muted) and the capture
+    /// volume (0 = silent) that the ALSA control plugin `plugin` shows for
+    /// the default source, `None` for a control it does not show; `None`
+    /// when the source records.
+    fn from_controls(
+        plugin: &str,
+        switch: Option<&[i32]>,
+        volume: Option<&[i32]>,
+    ) -> Option<SourceSilenced> {
+        let all_zero = |values: &[i32]| !values.is_empty() && values.iter().all(|v| *v == 0);
+        match volume {
+            // The plugins show the controls of a default source only.
+            None => Some(SourceSilenced::Missing),
+            // PipeWire's PulseAudio server names a default source even when
+            // it has none; the plugin then finds no channels.
+            Some([]) if plugin == "pulse" => Some(SourceSilenced::Missing),
+            _ if switch.is_some_and(all_zero) => Some(SourceSilenced::Muted),
+            // Without channels, pipewire-alsa does not know the volume of the
+            // source: a virtual one, such as a noise filter.
+            Some(volume) => all_zero(volume).then_some(SourceSilenced::ZeroVolume),
         }
     }
 }
 
-/// The default source of PipeWire or PulseAudio, when it records only silence.
+/// The default source of PipeWire or PulseAudio, when nothing can be
+/// recorded from it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SilencedSource {
     /// `PipeWire`, or `the sound server` when it is reached through the
@@ -572,55 +587,68 @@ impl std::fmt::Display for SilencedSource {
                  `wpctl set-volume @DEFAULT_AUDIO_SOURCE@ 100%` or \
                  `pactl set-source-volume @DEFAULT_SOURCE@ 100%`"
             ),
+            // The commands work without a default source and without the
+            // user's systemd.
+            SourceSilenced::Missing => write!(
+                f,
+                "{server} has no default source, so there is no microphone to record from; \
+                 look for yours in `wpctl status` or `pactl list short sources`, and check \
+                 with `pgrep -a wireplumber` that PipeWire's session manager runs. If either \
+                 is missing, or no source is the default, restart the sound server"
+            ),
         }
     }
 }
 
-/// Whether the default source of the sound server is muted or at zero
-/// volume, as its ALSA control plugin (pipewire-alsa or the PulseAudio
+/// Whether the default source of the sound server is missing, muted or at
+/// zero volume, as its ALSA control plugin (pipewire-alsa or the PulseAudio
 /// plugin, the ALSA `default` control on such systems) shows it. `None` when
 /// it records, or when ALSA's default control is not a sound server's.
+///
+/// Reads the controls themselves: ALSA's mixer interface shows a volume
+/// without channels as one channel at volume 0.
 fn silenced_default_source() -> Option<SilencedSource> {
-    use alsa::mixer::{Mixer, SelemChannelId, SelemId};
-    let server = {
-        let ctl = alsa::Ctl::new("default", false).ok()?;
-        match ctl.card_info().ok()?.get_id().ok()? {
-            "pipewire" => "PipeWire",
-            "pulse" => "the sound server",
-            _ => return None,
-        }
+    use alsa::ctl::{ElemId, ElemIface};
+    let info = alsa::Ctl::new("default", false).ok()?.card_info().ok()?;
+    let plugin = info.get_id().ok()?;
+    let server = match plugin {
+        "pipewire" => "PipeWire",
+        "pulse" => "the sound server",
+        _ => return None,
     };
-    let mixer = Mixer::new("default", false).ok()?;
-    let capture = mixer.find_selem(&SelemId::new("Capture", 0))?;
-    let channels: Vec<SelemChannelId> = SelemChannelId::all()
-        .iter()
-        .copied()
-        .filter(|c| !matches!(c, SelemChannelId::Unknown | SelemChannelId::Last))
-        .filter(|c| capture.has_capture_channel(*c))
-        .collect();
-    let switches: Vec<bool> = if capture.has_capture_switch() {
-        channels
-            .iter()
-            .filter_map(|c| capture.get_capture_switch(*c).ok())
-            .map(|on| on != 0)
-            .collect()
-    } else {
-        Vec::new()
+    let controls = alsa::hctl::HCtl::new("default", false).ok()?;
+    controls.load().ok()?;
+    // The values of the control `name`, one per channel.
+    let values = |name| -> alsa::Result<Option<Vec<i32>>> {
+        let mut id = ElemId::new(ElemIface::Mixer);
+        id.set_name(name);
+        let Some(control) = controls.find_elem(&id) else {
+            return Ok(None);
+        };
+        let (count, value) = (control.info()?.get_count(), control.read()?);
+        let channel = |i| {
+            value
+                .get_integer(i)
+                .or_else(|| value.get_boolean(i).map(i32::from))
+        };
+        Ok(Some((0..count).filter_map(channel).collect()))
     };
-    let (volumes, min_volume) = if capture.has_capture_volume() {
-        let volumes = channels
-            .iter()
-            .filter_map(|c| capture.get_capture_volume(*c).ok())
-            .collect();
-        (volumes, capture.get_capture_volume_range().0)
-    } else {
-        (Vec::new(), 0)
-    };
-    let why = SourceSilenced::from_mixer(&switches, &volumes, min_volume)?;
+    let switch = values(c"Capture Switch").ok()?;
+    let volume = values(c"Capture Volume").ok()?;
+    let why = SourceSilenced::from_controls(plugin, switch.as_deref(), volume.as_deref())?;
     Some(SilencedSource {
         server: server.to_string(),
         why,
     })
+}
+
+/// Whether `device` records from a sound server that does not answer: the
+/// error of the PulseAudio plugin and that of pipewire-alsa on ALSA's default
+/// control.
+fn sound_server_gone(device: &cpal::Device) -> bool {
+    records_server_default(device)
+        && alsa::Ctl::new("default", false)
+            .is_err_and(|e| [libc::ECONNREFUSED, libc::EHOSTDOWN].contains(&e.errno()))
 }
 
 /// Whether `device` records from the sound server's default source.
@@ -663,8 +691,8 @@ impl Input {
 }
 
 /// The microphone a recording would use now for `wanted` (as in
-/// `audio.input_device`), and whether it records only silence because its
-/// source is muted or at zero volume.
+/// `audio.input_device`), and why nothing can be recorded from it when its
+/// source is missing, muted or at zero volume.
 pub fn input_device(wanted: Option<&str>) -> Result<(Input, Option<SilencedSource>)> {
     let found = find_input(wanted)?;
     let input = Input {
@@ -767,8 +795,15 @@ fn is_absent(kind: cpal::ErrorKind) -> bool {
     )
 }
 
-/// Why a microphone that is there cannot be opened, in words.
-fn open_failure(e: &cpal::Error) -> String {
+/// Why a microphone that is there cannot be opened, in words;
+/// `server_gone` when it records from a sound server that does not answer.
+fn open_failure(e: &cpal::Error, server_gone: bool) -> String {
+    if server_gone {
+        return format!(
+            "the sound server does not answer; see whether it runs with `wpctl status` \
+             or `pactl info`, and start it again: {e}"
+        );
+    }
     match e.kind() {
         cpal::ErrorKind::DeviceBusy => {
             "it is busy: another program (such as the sound server) holds it".to_string()
@@ -794,6 +829,7 @@ fn find_input_in<D, C, I>(
     name: impl Fn(&D) -> String,
     mut open: impl FnMut(&D) -> std::result::Result<C, cpal::Error>,
     default: impl FnOnce() -> Option<D>,
+    server_gone: impl FnOnce(&D) -> bool,
 ) -> Result<FoundInput<D, C>>
 where
     I: IntoIterator<Item = D>,
@@ -824,14 +860,14 @@ where
                 log::debug!("microphone `{found}` is not there: {e}")
             }
             Err(e) => {
-                unusable.get_or_insert((found, e));
+                unusable.get_or_insert((device, found, e));
             }
         }
     }
-    if let Some((found, e)) = unusable {
+    if let Some((device, found, e)) = unusable {
         bail!(
             "the microphone `{found}` (audio.input_device: {wanted}) cannot be opened: {}",
-            open_failure(&e)
+            open_failure(&e, server_gone(&device))
         );
     }
     let device = default().ok_or_else(|| {
@@ -864,6 +900,7 @@ fn find_input(
         device_name,
         |device| device.default_input_config(),
         || host.default_input_device(),
+        sound_server_gone,
     )
 }
 
@@ -920,9 +957,9 @@ impl Recorder {
 
     /// Start recording, from the configured microphone, or from the default
     /// one when the configured one is not there; returns which. A
-    /// microphone whose source the sound server reports as muted or at zero
-    /// volume is refused, with the way to fix it: it would record only
-    /// silence.
+    /// microphone whose source the sound server reports as missing, muted or
+    /// at zero volume is refused, with the way to fix it: it would record
+    /// nothing or only silence.
     pub fn start(&mut self) -> Result<Input> {
         if let (Some(_), Some((input, _))) = (&self.active, &self.last) {
             return Ok(input.clone());
@@ -1010,9 +1047,13 @@ fn start_capture(
     }
     let supported = match config {
         Some(config) => config,
-        None => device
-            .default_input_config()
-            .context("cannot query microphone configuration")?,
+        None => device.default_input_config().map_err(|e| {
+            if sound_server_gone(device) {
+                anyhow!("microphone `{name}`: {}", open_failure(&e, true))
+            } else {
+                anyhow::Error::new(e).context("cannot query microphone configuration")
+            }
+        })?,
     };
     let format = supported.sample_format();
     let config: cpal::StreamConfig = supported.into();
@@ -1568,25 +1609,41 @@ mod tests {
     #[test]
     fn a_muted_or_silent_source_is_told_apart_from_one_that_records() {
         use SourceSilenced::*;
+        for plugin in ["pulse", "pipewire"] {
+            let why = |switch, volume| SourceSilenced::from_controls(plugin, switch, volume);
+            assert_eq!(why(Some(&[0]), Some(&[50, 50])), Some(Muted));
+            assert_eq!(why(Some(&[1]), Some(&[0, 0])), Some(ZeroVolume));
+            // Muted wins over a volume of 0.
+            assert_eq!(why(Some(&[0]), Some(&[0])), Some(Muted));
+            assert_eq!(why(Some(&[1]), Some(&[50, 50])), None);
+            // One channel that records is enough.
+            assert_eq!(why(Some(&[1]), Some(&[0, 1])), None);
+            assert_eq!(why(None, Some(&[0])), Some(ZeroVolume));
+        }
+    }
+
+    #[test]
+    fn a_missing_source_is_told_apart_from_one_at_volume_0() {
+        use SourceSilenced::*;
+        // pipewire-alsa shows no capture controls without a default source,
+        // the PulseAudio plugin a volume without channels.
         assert_eq!(
-            SourceSilenced::from_mixer(&[false, false], &[50, 50], 0),
-            Some(Muted)
+            SourceSilenced::from_controls("pipewire", None, None),
+            Some(Missing)
         );
         assert_eq!(
-            SourceSilenced::from_mixer(&[true, true], &[0, 0], 0),
-            Some(ZeroVolume)
+            SourceSilenced::from_controls("pulse", None, None),
+            Some(Missing)
         );
-        // Muted wins over a volume of 0.
-        assert_eq!(SourceSilenced::from_mixer(&[false], &[0], 0), Some(Muted));
         assert_eq!(
-            SourceSilenced::from_mixer(&[true, true], &[50, 50], 0),
+            SourceSilenced::from_controls("pulse", Some(&[1]), Some(&[])),
+            Some(Missing)
+        );
+        // pipewire-alsa shows that for a virtual source, which records.
+        assert_eq!(
+            SourceSilenced::from_controls("pipewire", Some(&[1]), Some(&[])),
             None
         );
-        // One channel that records is enough.
-        assert_eq!(SourceSilenced::from_mixer(&[false, true], &[0, 1], 0), None);
-        // A control without switch or volume says nothing.
-        assert_eq!(SourceSilenced::from_mixer(&[], &[], 0), None);
-        assert_eq!(SourceSilenced::from_mixer(&[], &[5], 5), Some(ZeroVolume));
     }
 
     #[test]
@@ -1607,6 +1664,16 @@ mod tests {
             why: SourceSilenced::ZeroVolume,
         };
         assert!(zero.to_string().contains("set-source-volume"), "{zero}");
+        // No command on the default source, which would fail without one.
+        let missing = SilencedSource {
+            server: "the sound server".into(),
+            why: SourceSilenced::Missing,
+        }
+        .to_string();
+        assert!(missing.contains("no default source"), "{missing}");
+        assert!(missing.contains("`wpctl status`"), "{missing}");
+        assert!(!missing.contains("@DEFAULT"), "{missing}");
+        assert!(!missing.contains("volume"), "{missing}");
         // Without word from the sound server: what to look at.
         let text = silence_report("USB Headset", None);
         assert!(text.contains("`USB Headset`") && text.contains("digital silence"));
@@ -1688,6 +1755,7 @@ mod tests {
                 d.opens.map_err(cpal::Error::from)
             },
             || default.map(there),
+            |_| false,
         );
         (found, opened.into_inner())
     }
@@ -1785,6 +1853,27 @@ mod tests {
     }
 
     #[test]
+    fn a_configured_microphone_of_a_sound_server_that_does_not_answer_says_so() {
+        for (server_gone, says_so) in [(true, true), (false, false)] {
+            let found = find_input_in(
+                Some("pulse"),
+                || Ok([failing("pulse", cpal::ErrorKind::BackendError)]),
+                |d: &FakeDevice| d.name.to_string(),
+                |d| d.opens.map_err(cpal::Error::from),
+                || None,
+                |_| server_gone,
+            );
+            let err = format!("{:#}", found.err().expect("an error"));
+            assert_eq!(
+                err.contains("the sound server does not answer"),
+                says_so,
+                "{err}"
+            );
+            assert!(err.contains("unclassified error"), "{err}");
+        }
+    }
+
+    #[test]
     fn the_first_matching_microphone_that_opens_is_used() {
         // ALSA lists a card under several names; the first that opens wins,
         // as before a missing microphone fell back.
@@ -1840,6 +1929,7 @@ mod tests {
             |d: &FakeDevice| d.name.to_string(),
             |_| Ok::<(), cpal::Error>(()),
             || Some(there("Default Audio Device")),
+            |_| false,
         );
         assert!(found.is_err());
     }
