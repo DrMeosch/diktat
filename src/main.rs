@@ -651,6 +651,16 @@ fn check(cli: &Cli) -> Result<ExitCode> {
         ));
     }
 
+    // The systemd unit reads API keys from this file.
+    let env_file = config::default_config_path().with_file_name("env");
+    if readable_by_others(&env_file) {
+        warnings.push(format!(
+            "{} may hold API keys and other users can read it; run `chmod 600 {}`",
+            env_file.display(),
+            env_file.display()
+        ));
+    }
+
     // `diktat last` delivers with the global output what a profile without
     // an output of its own (or one no longer configured) dictated.
     let needs_xdotool = resolved

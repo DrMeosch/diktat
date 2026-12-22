@@ -571,6 +571,25 @@ fn check_warns_about_a_key_other_users_can_read() {
 }
 
 #[test]
+fn check_warns_about_a_key_file_other_users_can_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let config = local_model_config(dir.path(), "");
+    std::fs::create_dir(dir.path().join("diktat")).unwrap();
+    let env_file = write(dir.path(), "diktat/env", "OPENAI_API_KEY=sk-1\n");
+    for (mode, warned) in [(0o644, true), (0o600, false)] {
+        std::fs::set_permissions(&env_file, std::fs::Permissions::from_mode(mode)).unwrap();
+        let o = command(&["-c", &config, "check"])
+            .env("XDG_CONFIG_HOME", dir.path())
+            .output()
+            .unwrap();
+        assert_succeeded(&o);
+        let text = stdout(&o);
+        assert_eq!(text.contains("may hold API keys"), warned, "{text}");
+    }
+}
+
+#[test]
 fn check_names_the_machines_that_receive_transcripts() {
     let dir = tempfile::tempdir().unwrap();
     let path = |host: &str| {
