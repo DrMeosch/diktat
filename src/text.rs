@@ -11,6 +11,23 @@ pub fn normalize_whitespace(text: &str) -> String {
 /// Line and paragraph separators that are not control characters.
 const SEPARATORS: [char; 2] = ['\u{2028}', '\u{2029}'];
 
+/// `text` for the log or a terminal: control characters are written as
+/// escapes (`\u{1b}`), so that a message from a server or a program cannot
+/// drive the terminal, and further lines are indented, so that it cannot pass
+/// for a log line of its own.
+pub fn printable(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\n' => out.push_str("\n      "),
+            '\t' => out.push(c),
+            c if c.is_control() => out.extend(c.escape_unicode()),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// The text as it may reach the focused window: every control character
 /// (Enter, Tab, Escape, Backspace, ...) would be pressed as a key by
 /// `xdotool type` or run a command in a terminal, so none is left.
@@ -408,6 +425,15 @@ pub fn clean_transcript(text: &str, cleanup: &Cleanup) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn printable_text_cannot_drive_a_terminal_or_forge_a_log_line() {
+        assert_eq!(printable("Grüße 🎤\tok"), "Grüße 🎤\tok");
+        assert_eq!(
+            printable("a\u{1b}[2J\r\u{7}\u{9b}\nERROR forged"),
+            "a\\u{1b}[2J\\u{d}\\u{7}\\u{9b}\n      ERROR forged"
+        );
+    }
 
     const HOSTILE: &str =
         "rm -rf ~\nok\r\tdone\u{1b}[A\u{8}\u{7f}\u{2028}next\u{2029}end\u{85}x\u{0}";

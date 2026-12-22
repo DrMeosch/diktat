@@ -22,7 +22,7 @@ use diktat::llm::HttpLlm;
 use diktat::mute;
 use diktat::notify::{SessionBus, SESSION_BUS_HINT};
 use diktat::pipeline::{CancelFlag, Job, Outcome, Pipeline, PipelineSettings, SaveAudio, TextSink};
-use diktat::EXAMPLE_CONFIG;
+use diktat::{text, EXAMPLE_CONFIG};
 
 #[derive(Parser)]
 #[command(
@@ -199,7 +199,8 @@ fn init_logging(level: u8) {
         if timestamps {
             write!(buf, "{} ", buf.timestamp_millis())?;
         }
-        writeln!(buf, "{:<5} {}", record.level(), record.args())
+        let message = text::printable(&record.args().to_string());
+        writeln!(buf, "{:<5} {message}", record.level())
     });
     builder.target(env_logger::Target::Stderr);
     let _ = builder.try_init();
@@ -266,7 +267,7 @@ fn main() -> ExitCode {
     match dispatch(&cli) {
         Ok(code) => code,
         Err(e) => {
-            eprintln!("error: {e:#}");
+            eprintln!("error: {}", text::printable(&format!("{e:#}")));
             ExitCode::FAILURE
         }
     }
@@ -359,7 +360,7 @@ fn client(cli: &Cli, request: Request) -> Result<ExitCode> {
         println!("{}", response.text.as_ref().unwrap_or(&response.message));
         Ok(ExitCode::SUCCESS)
     } else {
-        eprintln!("error: {}", response.message);
+        eprintln!("error: {}", text::printable(&response.message));
         Ok(ExitCode::FAILURE)
     }
 }
@@ -426,7 +427,7 @@ const HISTORY_TEXT_CHARS: usize = 60;
 fn list_history(cli: &Cli, json: bool) -> Result<ExitCode> {
     let response = control::send(&socket_path(cli), &Request::History)?;
     if !response.ok {
-        eprintln!("error: {}", response.message);
+        eprintln!("error: {}", text::printable(&response.message));
         return Ok(ExitCode::FAILURE);
     }
     let entries = response
