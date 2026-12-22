@@ -523,6 +523,12 @@ fn check(cli: &Cli) -> Result<ExitCode> {
                 ""
             },
         );
+        if m.download.as_ref().is_some_and(|d| d.sha256.is_empty()) {
+            warnings.push(format!(
+                "model {} has no sha256 in models.custom, so its download is not verified",
+                m.label
+            ));
+        }
         if !m.is_present() {
             match &m.download {
                 Some(d) if resolved.config.models.auto_download => warnings.push(format!(

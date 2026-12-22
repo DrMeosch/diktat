@@ -395,6 +395,21 @@ fn checksum_is_compared_without_regard_to_case_and_may_be_absent_for_configured_
 }
 
 #[test]
+fn an_unverifiable_download_over_plain_http_is_refused() {
+    let source = DownloadSource {
+        // TEST-NET-1: refused before anything connects to it.
+        url: "http://192.0.2.1/a/b/resolve/main/m.bin".into(),
+        size: 0,
+        sha256: String::new(),
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let started = Instant::now();
+    let err = download(&source, &dir.path().join("m.bin"), &mut |_, _| {}).unwrap_err();
+    assert!(err.to_string().contains("sha256"), "{err}");
+    assert!(started.elapsed() < Duration::from_secs(1));
+}
+
+#[test]
 fn fetch_model_downloads_once_and_then_leaves_the_file_alone() {
     let data = payload();
     let (url, seen) = serve_ranges(&data);

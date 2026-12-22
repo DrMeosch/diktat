@@ -493,7 +493,9 @@ profiles:
 files are downloaded from. `files` maps each quantization to a file in the
 repository's top directory; `quant` picks the one a profile gets without
 `:QUANT` (`whisper-large-v3-turbo-german:F16` names the other). `size` and
-`sha256` are optional; when given, the download is checked against them. The
+`sha256` are optional; when given, the download is checked against them. Give
+the `sha256`: without it `diktat check` warns, the log names the checksum of
+the file downloaded, and a download over plain `http://` is refused. The
 Hugging Face page of a file shows both. The files are stored in a directory
 named after the id inside the models directory. An id that is already in the
 catalog is rejected.

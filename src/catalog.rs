@@ -12,7 +12,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use crate::config::{expand_tilde, CustomModel};
+use crate::config::{expand_tilde, plain_http_host, CustomModel};
 
 /// Slimmed copy of Handy's catalog, embedded at build time.
 const CATALOG_JSON: &str = include_str!("../assets/catalog.json");
@@ -445,6 +445,16 @@ pub fn download(
     dest: &Path,
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<()> {
+    if source.sha256.is_empty() {
+        if let Some(host) = plain_http_host(&source.url) {
+            bail!(
+                "not downloading {}: over plain http:// from {host} a file without a sha256 \
+                 cannot be trusted; add its sha256 to models.custom, or use an https:// \
+                 models.hf_endpoint",
+                source.url
+            );
+        }
+    }
     if let Some(dir) = dest.parent() {
         fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
     }
@@ -472,8 +482,14 @@ pub fn download(
             source.size
         );
     }
-    if !source.sha256.is_empty() {
-        let actual = sha256_file(&part)?;
+    let actual = sha256_file(&part)?;
+    if source.sha256.is_empty() {
+        log::warn!(
+            "{} was not verified: its models.custom entry has no sha256. To pin this file, add \
+             sha256: {actual}",
+            source.url
+        );
+    } else {
         if !actual.eq_ignore_ascii_case(&source.sha256) {
             fs::remove_file(&part).ok();
             bail!(
@@ -498,6 +514,8 @@ fn fetch(
 ) -> Result<u64> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(20)))
+        // A redirect must not lead from https:// to http://.
+        .https_only(source.url.starts_with("https://"))
         .timeout_recv_response(Some(Duration::from_secs(60)))
         .http_status_as_error(false)
         .build()

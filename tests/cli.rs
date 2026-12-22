@@ -925,6 +925,22 @@ fn configured_models_are_downloaded_verified_listed_and_removed() {
 }
 
 #[test]
+fn check_warns_about_a_configured_model_without_a_checksum() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = custom_model_config(dir.path(), "https://hf.test", &"0".repeat(64));
+    let warned = |config: &str| {
+        let o = diktat(&["-c", config, "check"]);
+        assert_succeeded(&o);
+        stdout(&o).contains("has no sha256 in models.custom")
+    };
+    assert!(!warned(&config));
+    let text = std::fs::read_to_string(&config)
+        .unwrap()
+        .replace("model: talk-de", "model: talk-de:F16");
+    assert!(warned(&write(dir.path(), "f16.yml", &text)));
+}
+
+#[test]
 fn a_configured_model_with_the_wrong_checksum_is_not_kept() {
     let (url, _seen) = serve(|_| Reply::bytes(200, &[7u8; 4096]));
     let dir = tempfile::tempdir().unwrap();
