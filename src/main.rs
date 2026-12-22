@@ -769,8 +769,9 @@ const MICROPHONE_PROBE_WAIT: Duration = Duration::from_secs(3);
 
 /// Name the microphone dictation records from (`audio.input_device`, or the
 /// system default), and warn when the configured one is not there, so that
-/// the default is used, or when it would record only silence: its source is
-/// muted or at zero volume, or a short recording is digital silence.
+/// the default is used, or when it would record nothing or only silence: its
+/// source is missing, muted or at zero volume, or a short recording is digital
+/// silence.
 fn check_microphone(input: Option<&str>, warnings: &mut Vec<String>) {
     let (found, silenced) = match audio::input_device(input) {
         Ok(found) => found,

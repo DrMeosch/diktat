@@ -1564,8 +1564,9 @@ pub fn run(resolved: Resolved, options: RunOptions) -> Result<()> {
     daemon.save_audio = options.save_audio.clone();
     daemon.notifier = notifier.clone();
     daemon.mute = mute;
-    // A muted microphone is refused at every recording start, and a missing
-    // one replaced by the default; say it now too.
+    // A muted or missing default microphone is refused at every recording
+    // start, and a missing configured one replaced by the default; say it now
+    // too.
     match audio::input_device(cfg.audio.input_device.as_deref()) {
         Ok((input, silenced)) => {
             daemon.note_input(&input);
@@ -1576,7 +1577,11 @@ pub fn run(resolved: Resolved, options: RunOptions) -> Result<()> {
                         input.name
                     );
                     log::warn!("{why}");
-                    notifier.notify(Notice::warning("Microphone off", why));
+                    let summary = match source.why {
+                        audio::SourceSilenced::Missing => "No microphone",
+                        _ => "Microphone off",
+                    };
+                    notifier.notify(Notice::warning(summary, why));
                 }
                 None => log::debug!("microphone: {}", input.name),
             }
