@@ -24,6 +24,8 @@ UMask=0077
 # writable: the control socket, the status file, the last transcript and the
 # note of a muted sound output live there.
 NoNewPrivileges=yes
+# A core dump would hold recordings, transcripts and API keys.
+LimitCORE=0
 LockPersonality=yes
 RestrictRealtime=yes
 SystemCallArchitectures=native

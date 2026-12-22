@@ -21,4 +21,5 @@ you unless you prefer otherwise.
 diktat runs with the rights of the logged-in user, records the microphone
 only while a shortcut is held or toggled on, sends transcripts over the
 network only to the LLM endpoints you configure, and otherwise only downloads
-models. Reports about these boundaries are especially welcome.
+models. It turns off core dumps of itself, which would hold recordings,
+transcripts and API keys. Reports about these boundaries are especially welcome.

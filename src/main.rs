@@ -242,8 +242,22 @@ fn socket_path(cli: &Cli) -> PathBuf {
         .unwrap_or_else(|| config::default_socket_path(&|k| std::env::var(k).ok()))
 }
 
+/// Keep recordings, transcripts and API keys out of core dumps. Only the soft
+/// limit: programs diktat starts may raise theirs again.
+fn disable_core_dumps() {
+    use rustix::process::{getrlimit, setrlimit, Resource, Rlimit};
+    let limit = Rlimit {
+        current: Some(0),
+        maximum: getrlimit(Resource::Core).maximum,
+    };
+    if let Err(e) = setrlimit(Resource::Core, limit) {
+        eprintln!("warning: cannot turn off core dumps: {e}");
+    }
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    disable_core_dumps();
     // alsa-lib reports every plugin it probes on stderr; keep that out of the
     // way unless the engine-level log was asked for.
     if !matches!(&cli.command, Command::Run(args) if args.verbose) {
