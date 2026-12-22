@@ -278,8 +278,9 @@ Paste methods pass the text through the clipboard, so clipboard history tools
 (Klipper, CopyQ, GPaste, ...) can see every dictation. With `clipboard:
 restore` it is marked like a password, which tools that honour the mark do not
 keep, and it does not stay on the clipboard: without a previous text to
-restore the clipboard is emptied. Use `direct` for sensitive text. A password that a password manager put on the clipboard is not restored
-as ordinary text; the clipboard is emptied after the paste instead.
+restore the clipboard is emptied. A password that a password manager put on
+the clipboard is not restored as ordinary text; the clipboard is emptied after
+the paste instead. Use `direct` for sensitive text.
 
 `diktat last` delivers the last transcript again, for example into the right
 window after a dictation went to the wrong one: bound to a key in the window
