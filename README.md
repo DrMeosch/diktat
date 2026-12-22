@@ -268,7 +268,8 @@ urgency and how long they stay.
 `output.method` (globally or per profile): `ctrl_v`, `ctrl_shift_v` (terminals),
 `shift_insert`, `direct` (typed with `xdotool type`), `clipboard`,
 `external_script` (the text goes to the program in `output.script` on stdin,
-with the profile name as its argument, instead of being pasted), `stdout`,
+with the profile name as its argument, instead of being pasted; it is killed
+after `output.script_timeout_ms`, default 30000, `null` for no limit), `stdout`,
 `none`. Paste methods restore the previous
 clipboard text unless `clipboard: keep`. `auto_submit: enter` presses Enter
 afterwards.

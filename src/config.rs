@@ -384,6 +384,8 @@ pub struct OutputConfig {
     pub append_trailing_space: bool,
     /// Program for `external_script`; receives the text on stdin and the profile name as `$1`.
     pub script: Option<PathBuf>,
+    /// How long `script` may take before it is killed; unset = no limit.
+    pub script_timeout_ms: Option<u64>,
     /// Program the text goes through before it is delivered; unset = none.
     pub filter: Option<FilterConfig>,
     /// Keep the last transcript delivered for `diktat last` (global only).
@@ -405,6 +407,7 @@ impl Default for OutputConfig {
             auto_submit: AutoSubmit::Off,
             append_trailing_space: false,
             script: None,
+            script_timeout_ms: Some(30_000),
             filter: None,
             keep_last: true,
             history: HistoryConfig::default(),
@@ -526,6 +529,9 @@ pub struct OutputOverride {
     pub auto_submit: Option<AutoSubmit>,
     pub append_trailing_space: Option<bool>,
     pub script: Option<PathBuf>,
+    /// Replaces the global limit; `null` turns it off for the profile.
+    #[serde(deserialize_with = "present")]
+    pub script_timeout_ms: Option<Option<u64>>,
     /// Replaces the global filter; `null` turns it off for the profile.
     #[serde(deserialize_with = "present")]
     pub filter: Option<Option<FilterConfig>>,
@@ -545,6 +551,7 @@ impl OutputConfig {
                 .append_trailing_space
                 .unwrap_or(self.append_trailing_space),
             script: o.script.clone().or_else(|| self.script.clone()),
+            script_timeout_ms: o.script_timeout_ms.unwrap_or(self.script_timeout_ms),
             filter: match &o.filter {
                 Some(filter) => filter.clone(),
                 None => self.filter.clone(),

@@ -172,6 +172,7 @@ output:
   auto_submit: off          # off | enter | ctrl_enter
   append_trailing_space: false
   script: null
+  script_timeout_ms: 30000  # a script that takes longer is killed; null = no limit
   # A program the text goes through after clean-up and post-processing,
   # before it is delivered: it gets the text on stdin (with line breaks only
   # under `post_process: {multi_line: true}`, then a final line break) and
