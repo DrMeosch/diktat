@@ -571,6 +571,19 @@ fn check_warns_about_a_key_other_users_can_read() {
 }
 
 #[test]
+fn an_api_key_env_that_names_no_variable_does_not_stop_the_start() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["\"\"", "NAME=sk-1"] {
+        let llm = format!(
+            "llm:\n  providers:\n    p:\n      base_url: https://llm.test/v1\n      model: m\n      \
+             api_key: sk-1\n      api_key_env: {name}\n"
+        );
+        let config = local_model_config(dir.path(), &llm);
+        assert_succeeded(&diktat(&["-c", &config, "check"]));
+    }
+}
+
+#[test]
 fn check_warns_about_a_key_file_other_users_can_read() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();

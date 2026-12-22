@@ -227,7 +227,11 @@ fn load_config(cli: &Cli) -> Result<Resolved> {
 /// holds them now. Call it before any thread is started.
 fn forget_api_keys(resolved: &Resolved) {
     for provider in resolved.config.llm.providers.values() {
-        if let Some(var) = &provider.api_key_env {
+        let name = provider
+            .api_key_env
+            .as_ref()
+            .filter(|var| !var.is_empty() && !var.contains(['=', '\0']));
+        if let Some(var) = name {
             std::env::remove_var(var);
         }
     }

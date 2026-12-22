@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use ureq::ResponseExt;
 
 use crate::config::{expand_tilde, plain_http_host, CustomModel};
 
@@ -515,7 +516,13 @@ fn fetch(
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(20)))
         // A redirect must not lead from https:// to http://.
-        .https_only(source.url.starts_with("https://"))
+        .https_only(
+            source
+                .url
+                .get(..8)
+                .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://")),
+        )
+        .save_redirect_history(true)
         .timeout_recv_response(Some(Duration::from_secs(60)))
         .http_status_as_error(false)
         .build()
@@ -527,6 +534,16 @@ fn fetch(
     let response = request
         .call()
         .with_context(|| format!("download of {} failed", source.url))?;
+    if source.sha256.is_empty() {
+        let mut hops = response.get_redirect_history().into_iter().flatten();
+        if let Some(host) = hops.find_map(|uri| plain_http_host(&uri.to_string())) {
+            bail!(
+                "not downloading {}: it redirects to plain http:// on {host}, where a file \
+                 without a sha256 cannot be trusted; add its sha256 to models.custom",
+                source.url
+            );
+        }
+    }
     let status = response.status().as_u16();
     let mut file = match status {
         206 => OpenOptions::new().append(true).open(part)?,

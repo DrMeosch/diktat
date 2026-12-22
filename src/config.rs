@@ -538,6 +538,13 @@ pub struct OutputOverride {
 }
 
 impl OutputConfig {
+    fn validate_script_timeout(&self) -> Result<()> {
+        if self.script_timeout_ms == Some(0) {
+            bail!("`script_timeout_ms` must be at least 1, or null for no limit");
+        }
+        Ok(())
+    }
+
     pub fn with_override(&self, o: &OutputOverride) -> OutputConfig {
         OutputConfig {
             method: o.method.unwrap_or(self.method),
@@ -1110,6 +1117,7 @@ impl Config {
             filter.validate().context("output.filter")?;
         }
         self.output.history.validate()?;
+        self.output.validate_script_timeout().context("output")?;
 
         let cancel_shortcut = match &self.hotkeys.cancel {
             Some(s) => Some(parse_shortcut(s).context("hotkeys.cancel")?),
@@ -1171,6 +1179,9 @@ impl Config {
                     .validate()
                     .with_context(|| format!("{ctx}: output.filter"))?;
             }
+            output
+                .validate_script_timeout()
+                .with_context(|| format!("{ctx}: output"))?;
             let output = expand_paths(output);
 
             profiles.push(Profile {
@@ -2318,6 +2329,14 @@ profiles:
         assert_eq!(own.timeout_ms, default_filter_timeout_ms());
         assert_eq!(filter("off"), None);
         assert_eq!(resolve(MINIMAL).unwrap().profiles[0].output.filter, None);
+    }
+
+    #[test]
+    fn a_script_timeout_of_zero_is_refused() {
+        let e = error(&format!("output:\n  script_timeout_ms: 0\n{MINIMAL}"));
+        assert!(e.contains("script_timeout_ms") && e.contains("null"), "{e}");
+        let e = error("profiles:\n  a:\n    model: x\n    output: {script_timeout_ms: 0}\n");
+        assert!(e.contains("profile `a`: output"), "{e}");
     }
 
     #[test]
