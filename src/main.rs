@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -224,22 +225,60 @@ fn load_config(cli: &Cli) -> Result<Resolved> {
 
 /// Take the API keys out of the environment, which every program diktat
 /// starts (a filter, a script, xdotool, wpctl) would inherit; `resolved`
-/// holds them now. Call it before any thread is started.
-fn forget_api_keys(resolved: &Resolved) {
+/// holds them now. Returns them for a reload. Call it before any thread is
+/// started.
+fn forget_api_keys(resolved: &Resolved) -> HashMap<String, String> {
+    let mut keys = HashMap::new();
     for provider in resolved.config.llm.providers.values() {
         let name = provider
             .api_key_env
             .as_ref()
             .filter(|var| !var.is_empty() && !var.contains(['=', '\0']));
         if let Some(var) = name {
+            if let Ok(value) = std::env::var(var) {
+                keys.insert(var.clone(), value);
+            }
             std::env::remove_var(var);
         }
     }
+    keys
+}
+
+/// The configuration read again by the running daemon, with the `api_keys`
+/// it took out of its environment. A key variable it did not take then stays
+/// there for every program diktat starts, and cannot be removed safely while
+/// threads run: using it takes a restart.
+fn reload_config(path: &Path, api_keys: &HashMap<String, String>) -> Result<Resolved> {
+    let resolved = read_config_at(path, &|var| {
+        api_keys
+            .get(var)
+            .cloned()
+            .or_else(|| std::env::var(var).ok())
+    })?;
+    let mut providers = resolved.config.llm.providers.values();
+    let new = providers
+        .find_map(|p| {
+            p.api_key_env.as_ref().filter(|var| {
+                !var.is_empty() && !var.contains(['=', '\0']) && std::env::var_os(var).is_some()
+            })
+        })
+        .cloned();
+    if let Some(var) = new {
+        bail!(
+            "in {}: environment variable `{var}` (api_key_env) was not in use when diktat \
+             started; restart diktat to use it",
+            path.display()
+        );
+    }
+    Ok(resolved)
 }
 
 /// The validated configuration; the profiles' models are not looked up.
 fn read_config(cli: &Cli) -> Result<Resolved> {
-    let path = config_path(cli);
+    read_config_at(&config_path(cli), &|k| std::env::var(k).ok())
+}
+
+fn read_config_at(path: &Path, env: &dyn Fn(&str) -> Option<String>) -> Result<Resolved> {
     if !path.exists() {
         bail!(
             "no configuration at {}\ncreate one with: mkdir -p {} && diktat example-config > {}",
@@ -248,8 +287,8 @@ fn read_config(cli: &Cli) -> Result<Resolved> {
             path.display()
         );
     }
-    Config::load(&path)?
-        .resolve()
+    Config::load(path)?
+        .resolve_with(env)
         .with_context(|| format!("in {}", path.display()))
 }
 
@@ -299,7 +338,12 @@ fn dispatch(cli: &Cli) -> Result<ExitCode> {
             } else {
                 0
             });
-            let resolved = load_config(cli)?;
+            let resolved = read_config(cli)?;
+            // Unknown model names are configuration errors too.
+            daemon::resolve_models(&resolved)
+                .with_context(|| format!("in {}", config_path(cli).display()))?;
+            let api_keys = forget_api_keys(&resolved);
+            let path = config_path(cli);
             let save_audio = args
                 .save_audio
                 .clone()
@@ -313,6 +357,7 @@ fn dispatch(cli: &Cli) -> Result<ExitCode> {
                     dry_run: args.dry_run,
                     save_audio,
                 },
+                Box::new(move || reload_config(&path, &api_keys)),
             )?;
         }
         Command::Toggle { profile } => {

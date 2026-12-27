@@ -97,6 +97,25 @@ impl<T> ModelCache<T> {
         evicted
     }
 
+    /// Keep at most `max` entries from now on, and only those `keep` accepts;
+    /// returns the keys of the others. The least recently used go first.
+    pub fn resize(&mut self, max: usize, keep: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
+        self.max = max.max(1);
+        self.entries.sort_by_key(|e| std::cmp::Reverse(e.last_used));
+        let mut kept = 0;
+        let mut dropped = Vec::new();
+        self.entries.retain(|e| {
+            let stays = kept < self.max && keep(&e.key);
+            if stays {
+                kept += 1;
+            } else {
+                dropped.push(e.key.clone());
+            }
+            stays
+        });
+        dropped
+    }
+
     pub fn keys(&self) -> Vec<PathBuf> {
         self.entries.iter().map(|e| e.key.clone()).collect()
     }
@@ -502,6 +521,26 @@ impl Engine {
             vad: None,
             cancel: CancelToken::new(),
         }
+    }
+
+    /// Take `options` from a reloaded configuration. Loaded models stay,
+    /// except those not in `models`, those over `max_loaded`, and all of
+    /// them when the backend or the threads they run on changed.
+    pub fn reconfigure(&mut self, options: EngineOptions, models: &[PathBuf]) {
+        let same_device =
+            options.backend == self.options.backend && options.threads == self.options.threads;
+        for path in self.cache.resize(options.max_loaded, |path| {
+            same_device && models.iter().any(|m| m == path)
+        }) {
+            log::info!("unloading model {} (configuration changed)", path.display());
+        }
+        // Warn again about what the new configuration asks of a model.
+        for entry in &mut self.cache.entries {
+            entry.value.warned = false;
+            entry.value.ignored_words_warned.clear();
+        }
+        self.vad = None;
+        self.options = options;
     }
 
     /// Handle that aborts the transcription currently running on another thread.
@@ -1020,6 +1059,20 @@ mod tests {
 
     fn langs(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_resized_cache_keeps_what_is_still_wanted_and_used_latest() {
+        let mut cache = ModelCache::new(3);
+        let start = Instant::now();
+        for (i, key) in ["old", "gone", "new"].iter().enumerate() {
+            let at = start + Duration::from_secs(i as u64);
+            cache.get_or_load(Path::new(key), at, || Ok(())).unwrap();
+        }
+        let dropped = cache.resize(3, |key| key != Path::new("gone"));
+        assert_eq!(dropped, [PathBuf::from("gone")]);
+        assert_eq!(cache.resize(1, |_| true), [PathBuf::from("old")]);
+        assert_eq!(cache.keys(), [PathBuf::from("new")]);
     }
 
     #[test]

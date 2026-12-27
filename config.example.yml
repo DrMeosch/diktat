@@ -1,5 +1,6 @@
 # diktat configuration
 # Location: ~/.config/diktat/config.yml   (check it with `diktat check`)
+# A running diktat reads it again on SIGUSR1: `pkill -USR1 -x diktat`
 #
 # Only `profiles` is required; everything else shows the default value, except
 # `text.silence_phrases`, which are suggestions (their default is empty).
