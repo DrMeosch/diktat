@@ -19,9 +19,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use x11rb::connection::Connection;
+use x11rb::errors::ConnectionError;
 use x11rb::protocol::xkb::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{
     AtomEnum, ButtonIndex, ClientMessageEvent, ConnectionExt as _, CreateWindowAux, EventMask,
@@ -250,7 +252,8 @@ pub fn register(
         0,
         &CreateWindowAux::new(),
     )?;
-    conn.flush()?;
+    // A held key repeats, and a repeat can start one of the new grabs.
+    let down_at_start = keys_down(&conn).into_iter().collect();
 
     let conn = Arc::new(conn);
     let stop = Arc::new(AtomicBool::new(false));
@@ -264,6 +267,7 @@ pub fn register(
                 detectable,
                 tx.clone(),
                 stopped,
+                down_at_start,
             );
             match listener.run() {
                 Some(reason) => {
@@ -407,6 +411,9 @@ struct Listener {
     /// The key whose press started the running keyboard grab: until it is
     /// released, the X server sends diktat every key event.
     grab_key: Option<u16>,
+    /// Keys held since before the shortcuts were registered: their presses
+    /// are repeats until they have been released.
+    down_at_start: BTreeSet<u16>,
     /// An event read ahead while looking for a key repeat.
     pending: Option<Event>,
 }
@@ -418,6 +425,7 @@ impl Listener {
         detectable: bool,
         tx: Sender<ShortcutMessage>,
         stop: Arc<AtomicBool>,
+        down_at_start: BTreeSet<u16>,
     ) -> Listener {
         Listener {
             conn,
@@ -426,6 +434,7 @@ impl Listener {
             detectable,
             tx,
             grab_key: None,
+            down_at_start,
             pending: None,
         }
     }
@@ -436,7 +445,7 @@ impl Listener {
         loop {
             let event = match self.pending.take() {
                 Some(event) => event,
-                None => match self.conn.wait_for_event() {
+                None => match self.next_event() {
                     Ok(event) => event,
                     Err(e) => {
                         let released = self.matcher.reset();
@@ -480,6 +489,22 @@ impl Listener {
         }
     }
 
+    /// Wait for the next event. A release outside a grab is not reported,
+    /// so the keymap is watched while keys held at the start are still down.
+    fn next_event(&mut self) -> Result<Event, ConnectionError> {
+        while !self.down_at_start.is_empty() {
+            // Asked before reading the queue: a repeat sent before the
+            // release is then handled while the key still counts as held.
+            let down = keys_down(&self.conn);
+            if let Some(event) = self.conn.poll_for_event()? {
+                return Ok(event);
+            }
+            self.down_at_start.retain(|code| down.contains(code));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        self.conn.wait_for_event()
+    }
+
     fn send(&self, events: Vec<HotkeyEvent>) -> Result<(), ()> {
         for event in events {
             self.tx
@@ -493,7 +518,7 @@ impl Listener {
         let Some(code) = linux_code(keycode) else {
             return Vec::new();
         };
-        let value = match self.grab_key {
+        let mut value = match self.grab_key {
             // A registered combination went down and the grab starts: the
             // modifiers (and other keys) held before it were not reported.
             None => {
@@ -505,14 +530,14 @@ impl Listener {
             Some(_) if self.matcher.is_held(code) => 2,
             Some(_) => 1,
         };
+        if self.down_at_start.contains(&code) {
+            value = 2;
+        }
         self.matcher.on_key(code, value)
     }
 
     fn sync_held_keys(&mut self) {
-        match self.conn.query_keymap().map(|c| c.reply()) {
-            Ok(Ok(keymap)) => self.matcher.sync_keys(pressed_codes(&keymap.keys)),
-            _ => self.matcher.sync_keys([]),
-        }
+        self.matcher.sync_keys(keys_down(&self.conn));
     }
 
     fn key_release(&mut self, keycode: u8) -> Vec<HotkeyEvent> {
@@ -522,6 +547,7 @@ impl Listener {
         if self.grab_key == Some(code) {
             self.grab_key = None;
         }
+        self.down_at_start.remove(&code);
         self.matcher.on_key(code, 0)
     }
 
@@ -540,6 +566,14 @@ impl Listener {
             }
             Err(_) => false,
         }
+    }
+}
+
+/// Linux codes of the keys the X server reports as down; none if it cannot say.
+fn keys_down(conn: &RustConnection) -> Vec<u16> {
+    match conn.query_keymap().map(|c| c.reply()) {
+        Ok(Ok(keymap)) => pressed_codes(&keymap.keys),
+        _ => Vec::new(),
     }
 }
 

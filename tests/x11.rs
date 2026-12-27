@@ -490,6 +490,39 @@ fn a_reload_replaces_the_shortcuts() {
     d.logged("configuration reloaded", 3);
     tap(&conn, F8);
     d.wait_recording(Some("notes"));
+
+    // The key that stops the recording is still held, and repeats, while the
+    // shortcuts are replaced: that is not another press.
+    let pid = d.child.id().to_string();
+    let reload_after_recording = |n: usize| {
+        assert!(Command::new("kill")
+            .args(["-USR1", &pid])
+            .status()
+            .unwrap()
+            .success());
+        d.logged("reloaded after this recording", n);
+        down(&conn, F8);
+        d.logged("configuration reloaded", n + 2);
+        std::thread::sleep(HOLD);
+        assert_eq!(d.recording(), None, "{}", d.log());
+        up(&conn, F8);
+        std::thread::sleep(HOLD);
+        tap(&conn, F8);
+        d.wait_recording(Some("notes"));
+    };
+    assert!(repeats(&conn, F8));
+    reload_after_recording(2);
+
+    // Without repeats nothing reports the release of the held key; the next
+    // press counts all the same.
+    let repeat = ChangeKeyboardControlAux::new()
+        .key(u32::from(F8))
+        .auto_repeat_mode(AutoRepeatMode::OFF);
+    conn.change_keyboard_control(&repeat)
+        .unwrap()
+        .check()
+        .unwrap();
+    reload_after_recording(3);
 }
 
 #[test]
