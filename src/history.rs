@@ -85,6 +85,23 @@ impl History {
         history
     }
 
+    /// Take a reloaded configuration: what is kept stays, as far as it
+    /// allows. Switched on or off, this is [`History::open`] again.
+    pub fn configure(
+        &mut self,
+        keep_last: bool,
+        config: HistoryConfig,
+        file: Option<&Path>,
+        now: i64,
+    ) {
+        if keep_last != self.keep_last {
+            *self = History::open(keep_last, config, file, now);
+            return;
+        }
+        self.config = config;
+        self.prune(now);
+    }
+
     /// Whether transcripts are kept at all (`output.keep_last`).
     pub fn is_kept(&self) -> bool {
         self.keep_last

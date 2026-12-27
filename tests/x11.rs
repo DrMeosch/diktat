@@ -26,6 +26,7 @@ const M: u8 = 58;
 const LEFT_CTRL: u8 = 37;
 const CAPS_LOCK: u8 = 66;
 const NUM_LOCK: u8 = 77;
+const F7: u8 = 73;
 const F8: u8 = 74;
 /// X pointer button of `mouse5`.
 const MOUSE5: u8 = 9;
@@ -122,6 +123,7 @@ struct Daemon {
     child: Child,
     socket: PathBuf,
     log: Arc<Mutex<Vec<String>>>,
+    config: PathBuf,
     _dir: tempfile::TempDir,
 }
 
@@ -169,6 +171,7 @@ impl Daemon {
             child,
             socket,
             log,
+            config: config_path,
             _dir: dir,
         };
         daemon.wait_for(&format!("shortcuts: {shortcuts}"), || {
@@ -434,6 +437,59 @@ fn chords_drive_their_own_profiles_with_right_alt() {
 #[test]
 fn chords_drive_their_own_profiles_with_altgr() {
     chords_drive_their_own_profiles(true);
+}
+
+#[test]
+fn a_reload_replaces_the_shortcuts() {
+    let Some(x) = xvfb() else { return };
+    let (conn, _) = x11rb::connect(Some(&x.display)).expect("connect to Xvfb");
+    let models = tempfile::tempdir().unwrap();
+    let before = config(models.path());
+    let d = Daemon::start(&x.display, &before);
+    let reload = |config: &str, n: usize| {
+        std::fs::write(&d.config, config).unwrap();
+        let pid = d.child.id().to_string();
+        assert!(Command::new("kill")
+            .args(["-USR1", &pid])
+            .status()
+            .unwrap()
+            .success());
+        d.logged("configuration reloaded", n);
+    };
+
+    // Unchanged shortcuts are registered again, not refused as taken.
+    reload(&before, 1);
+    assert_eq!(d.status()["shortcuts"], "registered");
+    down(&conn, RIGHT_CTRL);
+    d.wait_recording(Some("english"));
+    up(&conn, RIGHT_CTRL);
+    d.wait_recording(None);
+
+    // F8 moves to another key: the old one is free, the new one records.
+    reload(&before.replace("shortcut: f8", "shortcut: f7"), 2);
+    assert_eq!(d.status()["shortcuts"], "registered");
+    tap(&conn, F8);
+    std::thread::sleep(HOLD);
+    assert_eq!(d.recording(), None);
+    tap(&conn, F7);
+    d.wait_recording(Some("notes"));
+
+    // While it records, a reload waits.
+    std::fs::write(&d.config, &before).unwrap();
+    let pid = d.child.id().to_string();
+    assert!(Command::new("kill")
+        .args(["-USR1", &pid])
+        .status()
+        .unwrap()
+        .success());
+    d.logged("reloaded after this recording", 1);
+    d.keeps_recording("notes", HOLD);
+    assert_eq!(d.count("configuration reloaded"), 2);
+    tap(&conn, F7);
+    d.wait_recording(None);
+    d.logged("configuration reloaded", 3);
+    tap(&conn, F8);
+    d.wait_recording(Some("notes"));
 }
 
 #[test]

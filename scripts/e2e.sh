@@ -6,7 +6,7 @@
 #
 # What is real: the binary, the model download from Hugging Face with its
 # checksum, the ALSA capture and playback path (cpal), resampling, Silero VAD,
-# the speech engine, the control socket, SIGUSR2, the external-script output,
+# the speech engine, the control socket, SIGUSR2, a reload on SIGUSR1, the external-script output,
 # the text filter that rewrites one profile's text before that output,
 # the status file and signal for status bars, the transcript history listed
 # and delivered again after a restart of the daemon (`diktat history`,
@@ -648,6 +648,35 @@ if [ "$(tr -d '[:space:]' <"$work/history.json")" = "[]" ] && [ ! -e "$history_f
     pass "diktat history clear forgot the transcripts"
 else
     fail "diktat history clear left transcripts behind"
+fi
+
+step "a changed configuration, read again on SIGUSR1"
+# How often a speech model was loaded, by either daemon.
+loads() { grep -cE ' loaded [^ ]+\.gguf \(' "$daemon_log" || true; }
+dictate_socket() {
+    run "$bin" start socket
+    speak
+    run "$bin" stop
+    wait_idle
+    run cat "$out"
+}
+before=$(loads)
+dictate_socket
+# Profile socket gets the text filter too.
+sed -i "s|^    model: $model_socket\$|&\n    output:\n      filter: {command: [$work/filter.sh]}|" \
+    "$XDG_CONFIG_HOME/diktat/config.yml"
+run kill -USR1 "$daemon_pid"
+await grep -F 'configuration reloaded' "$daemon_log" || fail "SIGUSR1 did not reload the configuration"
+dictate_socket
+if [ "$(typed_lines)" -eq 6 ] && typed_by socket 5 && typed_by socket 6 "$filtered_phrase"; then
+    pass "the dictation after the reload went through the new text filter"
+else
+    fail "the reload did not take the new text filter into use"
+fi
+if [ "$(loads)" -eq $((before + 1)) ]; then
+    pass "the model stayed loaded across the reload"
+else
+    fail "the model was loaded $(($(loads) - before)) times, expected once"
 fi
 run kill -TERM "$daemon_pid"
 wait "$daemon_pid" || fail "the restarted daemon exited with status $?"

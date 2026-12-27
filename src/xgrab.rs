@@ -15,12 +15,18 @@
 //! only as far as they matter for the configured shortcuts.
 
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
+use std::sync::Arc;
+use std::thread::JoinHandle;
 
 use anyhow::{bail, Context, Result};
 use x11rb::connection::Connection;
 use x11rb::protocol::xkb::{self, ConnectionExt as _};
-use x11rb::protocol::xproto::{ConnectionExt as _, EventMask, GrabMode, ModMask};
+use x11rb::protocol::xproto::{
+    AtomEnum, ButtonIndex, ClientMessageEvent, ConnectionExt as _, CreateWindowAux, EventMask,
+    Grab as AnyGrab, GrabMode, ModMask, Window, WindowClass,
+};
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 use x11rb::NONE;
@@ -190,10 +196,14 @@ pub enum ShortcutMessage {
 
 /// Register `shortcuts` with the X server named by `$DISPLAY` and report
 /// their presses and releases to `tx` from a background thread, by their
-/// position in `shortcuts`. Returns one warning per shortcut that cannot be
-/// used completely (another program registered it first, or the keyboard
-/// has no such modifier).
-pub fn register(shortcuts: Vec<Shortcut>, tx: Sender<ShortcutMessage>) -> Result<Vec<String>> {
+/// position in `shortcuts`. They stay registered until the returned [`Grabs`]
+/// are dropped. Also returns one warning per shortcut that cannot be used
+/// completely (another program registered it first, or the keyboard has no
+/// such modifier).
+pub fn register(
+    shortcuts: Vec<Shortcut>,
+    tx: Sender<ShortcutMessage>,
+) -> Result<(Grabs, Vec<String>)> {
     let (conn, screen) = x11rb::connect(None).context("cannot connect to the X server")?;
     let root = conn.setup().roots[screen].root;
     let warnings = grab_all(&conn, root, &shortcuts)?;
@@ -225,16 +235,85 @@ pub fn register(shortcuts: Vec<Shortcut>, tx: Sender<ShortcutMessage>) -> Result
     if !detectable {
         log::debug!("the X server cannot report key repeats as such; filtering them");
     }
+    // A window of our own, to send the listener a message that wakes it.
+    let window = conn.generate_id()?;
+    conn.create_window(
+        0,
+        window,
+        root,
+        0,
+        0,
+        1,
+        1,
+        0,
+        WindowClass::INPUT_ONLY,
+        0,
+        &CreateWindowAux::new(),
+    )?;
     conn.flush()?;
 
-    std::thread::Builder::new()
+    let conn = Arc::new(conn);
+    let stop = Arc::new(AtomicBool::new(false));
+    let (listener_conn, stopped) = (conn.clone(), stop.clone());
+    let thread = std::thread::Builder::new()
         .name("x11-shortcuts".into())
         .spawn(move || {
-            let reason = Listener::new(conn, shortcuts, detectable, tx.clone()).run();
-            let _ = tx.send(ShortcutMessage::Lost(reason));
+            let listener = Listener::new(
+                listener_conn.clone(),
+                shortcuts,
+                detectable,
+                tx.clone(),
+                stopped,
+            );
+            match listener.run() {
+                Some(reason) => {
+                    let _ = tx.send(ShortcutMessage::Lost(reason));
+                }
+                None => ungrab_all(&listener_conn, root),
+            }
         })
         .context("cannot start X11 thread")?;
-    Ok(warnings)
+    let grabs = Grabs {
+        conn,
+        window,
+        stop,
+        thread: Some(thread),
+    };
+    Ok((grabs, warnings))
+}
+
+/// The registered shortcuts. Dropping this releases them and ends the thread
+/// that reports them.
+pub struct Grabs {
+    conn: Arc<RustConnection>,
+    window: Window,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for Grabs {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let wake = ClientMessageEvent::new(32, self.window, AtomEnum::STRING, [0u32; 5]);
+        // With no event mask the server sends it to the window's creator.
+        let sent = self
+            .conn
+            .send_event(false, self.window, EventMask::NO_EVENT, wake)
+            .is_ok()
+            && self.conn.flush().is_ok();
+        // A connection that is gone ends the thread by itself.
+        if let Some(thread) = self.thread.take().filter(|_| sent) {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Release every grab, and wait until the server has, so that the same
+/// shortcuts can be registered again at once.
+fn ungrab_all(conn: &RustConnection, root: u32) {
+    let _ = conn.ungrab_key(AnyGrab::ANY, root, ModMask::ANY);
+    let _ = conn.ungrab_button(ButtonIndex::ANY, root, ModMask::ANY);
+    let _ = conn.get_input_focus().map(|c| c.reply());
 }
 
 fn grab_all(conn: &RustConnection, root: u32, shortcuts: &[Shortcut]) -> Result<Vec<String>> {
@@ -319,7 +398,9 @@ fn grab_all(conn: &RustConnection, root: u32, shortcuts: &[Shortcut]) -> Result<
 }
 
 struct Listener {
-    conn: RustConnection,
+    conn: Arc<RustConnection>,
+    /// Set by [`Grabs`] before it wakes the listener.
+    stop: Arc<AtomicBool>,
     matcher: Matcher,
     detectable: bool,
     tx: Sender<ShortcutMessage>,
@@ -332,13 +413,15 @@ struct Listener {
 
 impl Listener {
     fn new(
-        conn: RustConnection,
+        conn: Arc<RustConnection>,
         shortcuts: Vec<Shortcut>,
         detectable: bool,
         tx: Sender<ShortcutMessage>,
+        stop: Arc<AtomicBool>,
     ) -> Listener {
         Listener {
             conn,
+            stop,
             matcher: Matcher::new(shortcuts),
             detectable,
             tx,
@@ -347,8 +430,9 @@ impl Listener {
         }
     }
 
-    /// Handle events until the connection ends; returns why it ended.
-    fn run(mut self) -> String {
+    /// Handle events until the connection ends, and return why it ended; or
+    /// `None` when told to stop.
+    fn run(mut self) -> Option<String> {
         loop {
             let event = match self.pending.take() {
                 Some(event) => event,
@@ -357,12 +441,15 @@ impl Listener {
                     Err(e) => {
                         let released = self.matcher.reset();
                         if self.send(released).is_err() {
-                            return "the daemon stopped".into();
+                            return Some("the daemon stopped".into());
                         }
-                        return format!("{e}");
+                        return Some(format!("{e}"));
                     }
                 },
             };
+            if self.stop.load(Ordering::SeqCst) {
+                return None;
+            }
             let events = match event {
                 Event::KeyPress(e) => self.key_press(e.detail),
                 Event::KeyRelease(e) => {
@@ -388,7 +475,7 @@ impl Listener {
                 _ => Vec::new(),
             };
             if self.send(events).is_err() {
-                return "the daemon stopped".into();
+                return Some("the daemon stopped".into());
             }
         }
     }

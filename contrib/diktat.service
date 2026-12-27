@@ -7,6 +7,8 @@ After=graphical-session.target sound.target
 [Service]
 Type=simple
 ExecStart=/usr/bin/diktat run
+# `systemctl --user reload diktat` reads the configuration again.
+ExecReload=/bin/kill -USR1 $MAINPID
 Restart=on-failure
 RestartSec=3
 # Secrets for LLM post-processing (see api_key_env in the config): one

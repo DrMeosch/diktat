@@ -570,6 +570,61 @@ fn sigusr2_toggles_the_default_profile() {
     );
 }
 
+/// Send SIGUSR1 and wait until `diktat status` lists `profiles`.
+fn reload_until(d: &Daemon, profiles: &[&str]) {
+    let pid = d.child.id().to_string();
+    assert!(Command::new("kill")
+        .args(["-USR1", &pid])
+        .status()
+        .unwrap()
+        .success());
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let s = status(&d.socket);
+        let names: Vec<_> = s["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["name"].as_str().unwrap())
+            .collect();
+        if names == profiles {
+            return;
+        }
+        assert!(Instant::now() < deadline, "profiles stay {names:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn sigusr1_reloads_the_configuration_and_refuses_a_broken_one() {
+    let mut d = start("");
+    let original = std::fs::read_to_string(&d.config).unwrap();
+    let renamed = original.replace("  alpha:\n", "  gamma:\n");
+    std::fs::write(&d.config, &renamed).unwrap();
+    reload_until(&d, &["beta", "gamma"]);
+
+    // What `diktat check` refuses changes nothing, and the daemon goes on.
+    std::fs::write(
+        &d.config,
+        original.replace("default_profile: beta", "nonsense: 1"),
+    )
+    .unwrap();
+    reload_until(&d, &["beta", "gamma"]);
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(status(&d.socket)["state"], "idle");
+
+    // The next good one is taken.
+    std::fs::write(&d.config, &original).unwrap();
+    reload_until(&d, &["alpha", "beta"]);
+    assert!(d.child.try_wait().unwrap().is_none());
+    let log = stop_and_read_log(d);
+    assert_eq!(log.matches("configuration reloaded").count(), 2, "{log}");
+    assert!(
+        log.contains("configuration not reloaded") && log.contains("nonsense"),
+        "{log}"
+    );
+}
+
 #[test]
 fn startup_fails_on_invalid_config() {
     let dir = tempfile::tempdir().unwrap();

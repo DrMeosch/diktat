@@ -117,6 +117,23 @@ which is kept on disk.
 be yours and writable by no one else) and keeps the recordings until you delete
 them.
 
+### Changing the configuration
+
+A running diktat reads its configuration again on `SIGUSR1`:
+
+```sh
+pkill -USR1 -x diktat            # started with `diktat run`
+systemctl --user reload diktat   # started as the service
+```
+
+Every setting of the file takes effect, and models that are still configured
+stay loaded (a changed `models.backend` or `models.threads` loads them anew).
+While a recording goes on the reload waits for its end; recordings already
+stopped are transcribed as they were recorded. A file that `diktat check`
+refuses changes nothing: the log and a desktop notification say why. A restart
+is needed for other `diktat run` options and environment variables, so also for
+an `api_key_env` naming a variable diktat did not use when it started.
+
 ### As a systemd user service
 
 ```sh
@@ -625,8 +642,8 @@ the speech-to-text tests run when `DIKTAT_TEST_MODEL` points to a model file.
 `scripts/e2e.sh` runs a built binary the way a user does, on a machine without
 a sound card: it downloads two small models, plays the test recording into a
 PulseAudio null sink that serves as the microphone, drives the daemon through
-the control socket and `SIGUSR2`, and checks the text an external script
-receives, the warnings for a muted or silent microphone, that the speaker is
+the control socket and `SIGUSR2`, reloads it with `SIGUSR1`, and checks the
+text an external script receives, the warnings for a muted or silent microphone, that the speaker is
 muted with `pactl` while recording, and that a daemon without a notification
 service says so once and goes on. It needs
 `pulseaudio`, `pactl`, `paplay`, `python3`, the ALSA PulseAudio plugin and

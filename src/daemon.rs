@@ -41,6 +41,10 @@ pub struct RunOptions {
     pub save_audio: Option<SaveAudio>,
 }
 
+/// Reads the configuration file again, for SIGUSR1: validated like at the
+/// start, with the API keys the process took out of its environment.
+pub type Reload = Box<dyn Fn() -> Result<Resolved>>;
+
 /// Resolve every profile's model reference against the catalog.
 pub fn resolve_models(resolved: &Resolved) -> Result<Vec<ResolvedModel>> {
     resolved
@@ -103,6 +107,88 @@ pub fn fetch_model(label: &str, source: &DownloadSource, dest: &Path) -> Result<
     Ok(())
 }
 
+/// Fetch the missing models now rather than in the middle of the first
+/// dictation, on a thread of their own so profiles whose model is already
+/// present stay usable meanwhile; warn about those that cannot be fetched.
+fn fetch_missing(models: &[ResolvedModel], auto_download: bool, notifier: &Notifier) -> Result<()> {
+    let mut to_fetch: Vec<(String, DownloadSource, PathBuf)> = Vec::new();
+    let mut seen: Vec<&Path> = Vec::new();
+    for m in models {
+        if m.is_present() || seen.contains(&m.path.as_path()) {
+            continue;
+        }
+        seen.push(&m.path);
+        match &m.download {
+            Some(source) if auto_download => {
+                to_fetch.push((m.label.clone(), source.clone(), m.path.clone()))
+            }
+            _ => {
+                let why = format!(
+                    "model {} is missing ({}); its profiles will fail until it is downloaded \
+                     with `diktat models download`",
+                    m.label,
+                    m.path.display()
+                );
+                log::warn!("{why}");
+                notifier.notify(Notice::warning("Model missing", why));
+            }
+        }
+    }
+    if !to_fetch.is_empty() {
+        let notifier = notifier.clone();
+        std::thread::Builder::new()
+            .name("download".into())
+            .spawn(move || {
+                for (label, source, path) in to_fetch {
+                    if let Err(e) = fetch_model(&label, &source, &path) {
+                        log::error!("{e:#}");
+                        notifier.notify(Notice::error("Model download failed", format!("{e:#}")));
+                    }
+                }
+            })
+            .context("cannot start download thread")?;
+    }
+    Ok(())
+}
+
+/// What the worker takes from the configuration.
+struct WorkerSettings {
+    engine: EngineOptions,
+    pipeline: PipelineSettings,
+    /// The model file of every profile.
+    models: Vec<PathBuf>,
+    downloads: HashMap<PathBuf, (String, DownloadSource)>,
+    auto_download: bool,
+    unload_after: Duration,
+}
+
+fn worker_settings(
+    resolved: &Resolved,
+    models: &[ResolvedModel],
+    save_audio: Option<SaveAudio>,
+) -> Result<WorkerSettings> {
+    let cfg = &resolved.config;
+    Ok(WorkerSettings {
+        engine: engine_options(resolved)?,
+        pipeline: PipelineSettings {
+            vad_enabled: cfg.vad.enabled,
+            text: cfg.text.clone(),
+            save_audio,
+        },
+        models: models.iter().map(|m| m.path.clone()).collect(),
+        downloads: models
+            .iter()
+            .filter_map(|m| {
+                m.download
+                    .clone()
+                    .map(|d| (m.path.clone(), (m.label.clone(), d)))
+            })
+            .collect(),
+        auto_download: cfg.models.auto_download,
+        unload_after: Duration::from_secs(cfg.models.unload_after_secs),
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Worker thread
 // ---------------------------------------------------------------------------
@@ -111,6 +197,8 @@ enum WorkerMessage {
     /// A stopped recording to transcribe. Its id is the id of the recording.
     Job(Job),
     Preload(PathBuf),
+    /// The configuration was reloaded.
+    Reconfigure(Box<WorkerSettings>),
     /// A recording started: load its model, and decode the recording while
     /// it goes on if `live`.
     Started {
@@ -148,6 +236,8 @@ struct JobReport {
 trait Models {
     fn preload(&mut self, path: &Path) -> Result<()>;
     fn unload_idle(&mut self, ttl: Duration);
+    /// Take the new `options`; `models` are those still configured.
+    fn reconfigure(&mut self, options: EngineOptions, models: &[PathBuf]);
 }
 
 impl Models for Engine {
@@ -157,6 +247,10 @@ impl Models for Engine {
 
     fn unload_idle(&mut self, ttl: Duration) {
         Engine::unload_idle(self, ttl)
+    }
+
+    fn reconfigure(&mut self, options: EngineOptions, models: &[PathBuf]) {
+        Engine::reconfigure(self, options, models)
     }
 }
 
@@ -170,6 +264,7 @@ enum Work {
 enum Task {
     Job(Job),
     Preload(PathBuf),
+    Reconfigure(Box<WorkerSettings>),
     /// Load the model of a recording that started and prepare decoding it
     /// while it goes on.
     Start(u64),
@@ -304,6 +399,9 @@ where
         match message {
             WorkerMessage::Job(job) => self.tasks.push_back(Task::Job(job)),
             WorkerMessage::Preload(path) => self.tasks.push_back(Task::Preload(path)),
+            WorkerMessage::Reconfigure(settings) => {
+                self.tasks.push_back(Task::Reconfigure(settings))
+            }
             WorkerMessage::Started {
                 recording,
                 profile,
@@ -360,8 +458,19 @@ where
                 }
             }
             Task::Start(recording) => self.start(recording),
+            Task::Reconfigure(settings) => self.reconfigure(*settings),
         }
         None
+    }
+
+    fn reconfigure(&mut self, settings: WorkerSettings) {
+        self.pipeline
+            .engine
+            .reconfigure(settings.engine, &settings.models);
+        self.pipeline.settings = settings.pipeline;
+        self.downloads = settings.downloads;
+        self.auto_download = settings.auto_download;
+        self.unload_after = settings.unload_after;
     }
 
     fn load(&mut self, path: &Path) -> Result<()> {
@@ -607,7 +716,8 @@ fn deliver(
 // ---------------------------------------------------------------------------
 
 enum Event {
-    Shortcut(ShortcutMessage),
+    /// From the shortcut registration of this number.
+    Shortcut(u64, ShortcutMessage),
     Control(ControlMessage),
     Signal(i32),
     Report(JobReport),
@@ -638,7 +748,11 @@ fn shortcut_bindings(resolved: &Resolved) -> (Vec<Binding>, Vec<Shortcut>) {
     (bindings, shortcuts)
 }
 
-fn forward<T: Send + 'static>(rx: Receiver<T>, tx: Sender<Event>, wrap: fn(T) -> Event) {
+fn forward<T: Send + 'static>(
+    rx: Receiver<T>,
+    tx: Sender<Event>,
+    wrap: impl Fn(T) -> Event + Send + 'static,
+) {
     std::thread::spawn(move || {
         for item in rx {
             if tx.send(wrap(item)).is_err() {
@@ -708,6 +822,8 @@ struct Daemon<M> {
     /// warning and shown on the desktop) since the configured one was last
     /// there, so that it is told once and not at every recording.
     fallback_told: bool,
+    /// SIGUSR1 asked for the configuration to be read again.
+    reload_wanted: bool,
 }
 
 impl<M: Microphone> Daemon<M> {
@@ -722,11 +838,52 @@ impl<M: Microphone> Daemon<M> {
         status_bar: StatusBar,
     ) -> Daemon<M> {
         let cfg = &resolved.config;
+        let mut daemon = Daemon {
+            coordinator: Coordinator::new(Vec::new(), Duration::ZERO),
+            recorder,
+            feedback: Feedback::new(&FeedbackConfig::default()),
+            cancel,
+            engine_cancel,
+            jobs,
+            extra_recording: Duration::ZERO,
+            live: false,
+            recording: None,
+            next_job: 0,
+            pending: BTreeMap::new(),
+            completed: 0,
+            failed: 0,
+            shortcuts: "not registered".to_string(),
+            status_bar,
+            history: History::open(
+                cfg.output.keep_last,
+                cfg.output.history,
+                resolved.history_file.as_deref(),
+                history::now(),
+            ),
+            last_outputs: HashMap::new(),
+            output: resolved.output.clone(),
+            desktop: None,
+            save_audio: None,
+            notifier: Notifier::default(),
+            mute: None,
+            failure: None,
+            microphone: None,
+            fallback_told: false,
+            reload_wanted: false,
+            profiles: Vec::new(),
+            models: Vec::new(),
+            default_profile: 0,
+        };
+        daemon.configure(resolved, models);
+        daemon
+    }
+
+    /// Take over what the daemon itself uses of the configuration; `models`
+    /// holds the resolved model of every profile. No recording may be going
+    /// on: it belongs to a profile by its position.
+    fn configure(&mut self, resolved: &Resolved, models: Vec<ResolvedModel>) {
+        let cfg = &resolved.config;
         let profiles: Vec<_> = resolved.profiles.iter().cloned().map(Arc::new).collect();
-        let default_profile = profiles
-            .iter()
-            .position(|p| p.name == resolved.default_profile)
-            .unwrap_or(0);
         let rules = profiles
             .iter()
             .map(|p| ProfileRule {
@@ -744,44 +901,33 @@ impl<M: Microphone> Daemon<M> {
             })
             .collect();
         let max_recording = Duration::from_secs(cfg.audio.max_recording_secs);
-        Daemon {
-            coordinator: Coordinator::new(rules, max_recording),
-            recorder,
-            feedback: Feedback::new(&cfg.audio.feedback),
-            cancel,
-            engine_cancel,
-            jobs,
-            extra_recording: Duration::from_millis(cfg.audio.extra_recording_ms),
-            live: cfg.models.chunking.live && cfg.models.chunking.enabled && cfg.vad.enabled,
-            recording: None,
-            next_job: 0,
-            pending: BTreeMap::new(),
-            completed: 0,
-            failed: 0,
-            shortcuts: "not registered".to_string(),
-            status_bar,
-            history: History::open(
-                cfg.output.keep_last,
-                cfg.output.history,
-                resolved.history_file.as_deref(),
-                history::now(),
-            ),
-            last_outputs: profiles
-                .iter()
-                .map(|p| (p.name.clone(), resolved.last_output(&p.name).clone()))
-                .collect(),
-            output: resolved.output.clone(),
-            desktop: None,
-            save_audio: None,
-            notifier: Notifier::default(),
-            mute: None,
-            failure: None,
-            microphone: None,
-            fallback_told: false,
-            profiles,
-            models,
-            default_profile,
-        }
+        self.coordinator = Coordinator::new(rules, max_recording);
+        self.feedback = Feedback::new(&cfg.audio.feedback);
+        self.extra_recording = Duration::from_millis(cfg.audio.extra_recording_ms);
+        self.live = cfg.models.chunking.live && cfg.models.chunking.enabled && cfg.vad.enabled;
+        self.history.configure(
+            cfg.output.keep_last,
+            cfg.output.history,
+            resolved.history_file.as_deref(),
+            history::now(),
+        );
+        self.last_outputs = profiles
+            .iter()
+            .map(|p| (p.name.clone(), resolved.last_output(&p.name).clone()))
+            .collect();
+        self.output = resolved.output.clone();
+        self.default_profile = profiles
+            .iter()
+            .position(|p| p.name == resolved.default_profile)
+            .unwrap_or(0);
+        self.profiles = profiles;
+        self.models = models;
+    }
+
+    /// Whether to read the configuration again now: asked for, and no
+    /// recording goes on, which would lose its profile.
+    fn take_reload(&mut self) -> bool {
+        self.coordinator.recording().is_none() && std::mem::take(&mut self.reload_wanted)
     }
 
     fn profile_index(&self, name: Option<&str>) -> Result<usize, String> {
@@ -1345,13 +1491,14 @@ impl Drop for SocketFile<'_> {
 }
 
 /// Run the daemon until SIGINT/SIGTERM.
-pub fn run(resolved: Resolved, options: RunOptions) -> Result<()> {
+pub fn run(mut resolved: Resolved, options: RunOptions, reload: Reload) -> Result<()> {
     // Before the socket exists: from then on scripts and systemd see a running
     // daemon, and a signal must not kill it while the speech engine starts
     // (finding the GPUs can take seconds). Early signals wait for the main loop.
     let mut signals = signal_hook::iterator::Signals::new([
         signal_hook::consts::SIGINT,
         signal_hook::consts::SIGTERM,
+        signal_hook::consts::SIGUSR1,
         signal_hook::consts::SIGUSR2,
     ])
     .context("cannot install signal handlers")?;
@@ -1378,16 +1525,10 @@ pub fn run(resolved: Resolved, options: RunOptions) -> Result<()> {
         Notifier::default()
     });
     // Restores first what a daemon killed while recording left muted.
-    let muter = Muter::new(
-        SystemRunner::default(),
-        Some(resolved.mute_marker.clone()),
-        notifier.clone(),
-    );
     let mute = if cfg.audio.mute_output {
-        Some(OutputMute::start(muter)?)
+        Some(start_mute(&resolved, &notifier)?)
     } else {
-        let mut muter = muter;
-        muter.recover();
+        muter(&resolved, &notifier).recover();
         None
     };
 
@@ -1399,8 +1540,195 @@ pub fn run(resolved: Resolved, options: RunOptions) -> Result<()> {
     );
     log::debug!("compute devices: {:?}", engine::compute_devices());
 
+    announce(&resolved, &models, options.dry_run, &notifier);
+
+    // Worker: owns the engine, the LLM client and the output.
+    let settings = worker_settings(&resolved, &models, options.save_audio.clone())?;
+    let engine = Engine::new(settings.engine.clone());
+    let engine_cancel = engine.cancel_token();
+    let cancel = CancelFlag::default();
+    let (job_tx, job_rx) = mpsc::channel::<WorkerMessage>();
+    let (report_tx, report_rx) = mpsc::channel::<JobReport>();
+    let worker_cancel = cancel.clone();
+    // One output for the dictations and `diktat last`, used by one at a time.
+    let desktop = (!options.dry_run).then(|| Arc::new(Mutex::new(DesktopSink::system())));
+    let worker_desktop = desktop.clone();
+    let worker_notifier = notifier.clone();
+    std::thread::Builder::new()
+        .name("worker".into())
+        .spawn(move || {
+            let sink: Box<dyn TextSink> = match worker_desktop {
+                Some(desktop) => Box::new(desktop),
+                None => Box::new(StdoutSink),
+            };
+            let pipeline = Pipeline {
+                engine,
+                post: HttpLlm,
+                sink,
+                settings: settings.pipeline,
+                cancel: worker_cancel,
+                notifier: worker_notifier,
+            };
+            Worker::new(
+                pipeline,
+                settings.downloads,
+                settings.auto_download,
+                settings.unload_after,
+            )
+            .run(job_rx, report_tx)
+        })
+        .context("cannot start worker thread")?;
+
+    fetch_missing(&models, cfg.models.auto_download, &notifier)?;
+    preload(&resolved, &models, &job_tx);
+
+    // Event sources.
+    forward(report_rx, tx.clone(), Event::Report);
+
+    let (control_tx, control_rx) = mpsc::channel::<ControlMessage>();
+    std::thread::Builder::new()
+        .name("control".into())
+        .spawn(move || control::serve(listener, control_tx))
+        .context("cannot start control thread")?;
+    forward(control_rx, tx.clone(), Event::Control);
+
+    let (mut bindings, shortcuts) = shortcut_bindings(&resolved);
+    let mut registration = 0;
+    let (shortcut_state, mut grabs) = register_shortcuts(shortcuts, registration, &tx, &notifier);
+
+    let mut daemon = Daemon::new(
+        &resolved,
+        models,
+        Recorder::new(cfg.audio.input_device.clone()),
+        job_tx,
+        cancel,
+        engine_cancel,
+        StatusBar::new(&cfg.status, &resolved.status_file),
+    );
+    daemon.shortcuts = shortcut_state;
+    daemon.save_audio = options.save_audio.clone();
+    daemon.notifier = notifier.clone();
+    daemon.mute = mute;
+    check_microphone(&mut daemon, cfg.audio.input_device.as_deref());
+    if let Some(desktop) = desktop {
+        let (delivery_tx, delivery_rx) = mpsc::channel::<Delivery>();
+        let notifier = notifier.clone();
+        std::thread::Builder::new()
+            .name("output".into())
+            .spawn(move || deliver_all(delivery_rx, desktop, notifier))
+            .context("cannot start output thread")?;
+        daemon.desktop = Some(delivery_tx);
+    }
+    // Replaces what a daemon that did not stop cleanly left in the bar.
+    daemon.show_status();
+
+    log::info!("ready (control socket {})", options.socket.display());
+    let result = loop {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            // What a registration replaced by a reload still sent is dropped.
+            Ok(Event::Shortcut(of, _)) if of != registration => {}
+            Ok(Event::Shortcut(_, ShortcutMessage::Hotkey(event))) => {
+                dispatch_hotkey(&mut daemon, &bindings, event)
+            }
+            Ok(Event::Shortcut(_, ShortcutMessage::Lost(reason))) => {
+                let why = format!(
+                    "the connection to the X server ended ({reason}); shortcuts no longer \
+                     work, `diktat toggle` still does"
+                );
+                log::error!("{why}");
+                notifier.notify(Notice::error("Shortcuts stopped working", why));
+                daemon.shortcuts = format!("unavailable: X server connection lost ({reason})");
+            }
+            Ok(Event::Control((request, reply))) => daemon.control(request, reply),
+            Ok(Event::Signal(signal)) => {
+                if signal == signal_hook::consts::SIGUSR2 {
+                    let profile = daemon.default_profile;
+                    daemon.input(Input::Toggle { profile });
+                } else if signal == signal_hook::consts::SIGUSR1 {
+                    daemon.reload_wanted = true;
+                    if daemon.coordinator.recording().is_some() {
+                        log::info!("the configuration is reloaded after this recording");
+                    }
+                } else {
+                    log::info!("shutting down");
+                    break Ok(());
+                }
+            }
+            Ok(Event::Report(report)) => daemon.report(report),
+            Err(RecvTimeoutError::Timeout) => {
+                daemon.input(Input::Tick);
+                daemon.prune_history();
+            }
+            Err(RecvTimeoutError::Disconnected) => break Ok(()),
+        }
+        daemon.pump();
+        if daemon.take_reload() {
+            match prepare_reload(&reload, &resolved, &options, &notifier) {
+                Ok(next) => {
+                    notifier.configure(&next.resolved.config.notifications);
+                    // The old grabs go first: the new ones may overlap them.
+                    drop(grabs.take());
+                    registration += 1;
+                    let (new_bindings, shortcuts) = shortcut_bindings(&next.resolved);
+                    bindings = new_bindings;
+                    (daemon.shortcuts, grabs) =
+                        register_shortcuts(shortcuts, registration, &tx, &notifier);
+                    apply_reload(&mut daemon, &resolved, &next, &notifier);
+                    if daemon
+                        .jobs
+                        .send(WorkerMessage::Reconfigure(Box::new(next.worker)))
+                        .is_err()
+                    {
+                        daemon.worker_gone();
+                    }
+                    preload(&next.resolved, &next.models, &daemon.jobs);
+                    if let Err(e) = fetch_missing(
+                        &next.models,
+                        next.resolved.config.models.auto_download,
+                        &notifier,
+                    ) {
+                        log::error!("{e:#}");
+                    }
+                    daemon.show_status();
+                    resolved = next.resolved;
+                    log::info!("configuration reloaded");
+                }
+                Err(e) => {
+                    let why = format!("{e:#}; the configuration in use stays");
+                    log::error!("configuration not reloaded: {why}");
+                    notifier.notify(Notice::error("Configuration not reloaded", why));
+                    daemon.status_bar.error(Instant::now());
+                }
+            }
+        }
+    };
+    daemon.recorder.discard();
+    if let Some(mute) = &daemon.mute {
+        mute.restore(daemon.next_job, || {});
+        if !mute.settle(SHUTDOWN_RESTORE_WAIT) {
+            log::warn!("the sound output was not restored in time; the next start restores it");
+        }
+    }
+    result
+}
+
+fn muter(resolved: &Resolved, notifier: &Notifier) -> Muter<SystemRunner> {
+    Muter::new(
+        SystemRunner::default(),
+        Some(resolved.mute_marker.clone()),
+        notifier.clone(),
+    )
+}
+
+fn start_mute(resolved: &Resolved, notifier: &Notifier) -> Result<OutputMute> {
+    OutputMute::start(muter(resolved, notifier))
+}
+
+/// Say what the daemon runs with, and what is wrong with it.
+fn announce(resolved: &Resolved, models: &[ResolvedModel], dry_run: bool, notifier: &Notifier) {
+    let cfg = &resolved.config;
     let profiles = &resolved.profiles;
-    for (p, m) in profiles.iter().zip(&models) {
+    for (p, m) in profiles.iter().zip(models) {
         log::info!(
             "profile {}: {} -> {}{}{}",
             p.name,
@@ -1436,138 +1764,29 @@ pub fn run(resolved: Resolved, options: RunOptions) -> Result<()> {
         .map(|p| p.output.method)
         .chain(cfg.output.keep_last.then_some(resolved.output.method))
         .any(|method| method.uses_xdotool() || method.uses_clipboard());
-    if needs_x11 && !options.dry_run && std::env::var_os("DISPLAY").is_none() {
+    if needs_x11 && !dry_run && std::env::var_os("DISPLAY").is_none() {
         let why = "DISPLAY is not set, so text cannot be pasted or typed. Under systemd run \
                    `systemctl --user import-environment DISPLAY XAUTHORITY` before starting the \
                    service.";
         log::warn!("{why}");
         notifier.notify(Notice::warning("Text cannot be pasted", why));
     }
+}
 
-    // Worker: owns the engine, the LLM client and the output.
-    let engine = Engine::new(engine_options(&resolved)?);
-    let engine_cancel = engine.cancel_token();
-    let cancel = CancelFlag::default();
-    let (job_tx, job_rx) = mpsc::channel::<WorkerMessage>();
-    let (report_tx, report_rx) = mpsc::channel::<JobReport>();
-    let settings = PipelineSettings {
-        vad_enabled: cfg.vad.enabled,
-        text: cfg.text.clone(),
-        save_audio: options.save_audio.clone(),
-    };
-    let downloads: HashMap<PathBuf, (String, DownloadSource)> = models
-        .iter()
-        .filter_map(|m| {
-            m.download
-                .clone()
-                .map(|d| (m.path.clone(), (m.label.clone(), d)))
-        })
-        .collect();
-    let (auto_download, unload_after) = (
-        cfg.models.auto_download,
-        Duration::from_secs(cfg.models.unload_after_secs),
-    );
-    let worker_cancel = cancel.clone();
-    // One output for the dictations and `diktat last`, used by one at a time.
-    let desktop = (!options.dry_run).then(|| Arc::new(Mutex::new(DesktopSink::system())));
-    let worker_desktop = desktop.clone();
-    let worker_notifier = notifier.clone();
-    std::thread::Builder::new()
-        .name("worker".into())
-        .spawn(move || {
-            let sink: Box<dyn TextSink> = match worker_desktop {
-                Some(desktop) => Box::new(desktop),
-                None => Box::new(StdoutSink),
-            };
-            let pipeline = Pipeline {
-                engine,
-                post: HttpLlm,
-                sink,
-                settings,
-                cancel: worker_cancel,
-                notifier: worker_notifier,
-            };
-            Worker::new(pipeline, downloads, auto_download, unload_after).run(job_rx, report_tx)
-        })
-        .context("cannot start worker thread")?;
-
-    // Fetch missing models now rather than in the middle of the first
-    // dictation, on a thread of their own so profiles whose model is already
-    // present stay usable meanwhile.
-    let mut to_fetch: Vec<(String, DownloadSource, PathBuf)> = Vec::new();
-    let mut seen: Vec<&Path> = Vec::new();
-    for m in &models {
-        if m.is_present() || seen.contains(&m.path.as_path()) {
-            continue;
-        }
-        seen.push(&m.path);
-        match &m.download {
-            Some(source) if cfg.models.auto_download => {
-                to_fetch.push((m.label.clone(), source.clone(), m.path.clone()))
-            }
-            _ => {
-                let why = format!(
-                    "model {} is missing ({}); its profiles will fail until it is downloaded \
-                     with `diktat models download`",
-                    m.label,
-                    m.path.display()
-                );
-                log::warn!("{why}");
-                notifier.notify(Notice::warning("Model missing", why));
-            }
+/// Load the models of `models.preload`.
+fn preload(resolved: &Resolved, models: &[ResolvedModel], jobs: &Sender<WorkerMessage>) {
+    for name in &resolved.config.models.preload {
+        if let Some(i) = resolved.profiles.iter().position(|p| &p.name == name) {
+            let _ = jobs.send(WorkerMessage::Preload(models[i].path.clone()));
         }
     }
-    if !to_fetch.is_empty() {
-        let notifier = notifier.clone();
-        std::thread::Builder::new()
-            .name("download".into())
-            .spawn(move || {
-                for (label, source, path) in to_fetch {
-                    if let Err(e) = fetch_model(&label, &source, &path) {
-                        log::error!("{e:#}");
-                        notifier.notify(Notice::error("Model download failed", format!("{e:#}")));
-                    }
-                }
-            })
-            .context("cannot start download thread")?;
-    }
-    for name in &cfg.models.preload {
-        if let Some(i) = profiles.iter().position(|p| &p.name == name) {
-            let _ = job_tx.send(WorkerMessage::Preload(models[i].path.clone()));
-        }
-    }
+}
 
-    // Event sources.
-    forward(report_rx, tx.clone(), Event::Report);
-
-    let (control_tx, control_rx) = mpsc::channel::<ControlMessage>();
-    std::thread::Builder::new()
-        .name("control".into())
-        .spawn(move || control::serve(listener, control_tx))
-        .context("cannot start control thread")?;
-    forward(control_rx, tx.clone(), Event::Control);
-
-    let (bindings, shortcuts) = shortcut_bindings(&resolved);
-    let shortcut_state = register_shortcuts(shortcuts, &tx, &notifier);
-    drop(tx);
-
-    let mut daemon = Daemon::new(
-        &resolved,
-        models,
-        Recorder::new(cfg.audio.input_device.clone()),
-        job_tx,
-        cancel,
-        engine_cancel,
-        StatusBar::new(&cfg.status, &resolved.status_file),
-    );
-    daemon.shortcuts = shortcut_state;
-    daemon.save_audio = options.save_audio.clone();
-    daemon.notifier = notifier.clone();
-    daemon.mute = mute;
-    // A muted or missing default microphone is refused at every recording
-    // start, and a missing configured one replaced by the default; say it now
-    // too.
-    match audio::input_device(cfg.audio.input_device.as_deref()) {
+/// A muted or missing default microphone is refused at every recording
+/// start, and a missing configured one replaced by the default; say it
+/// before the first one too.
+fn check_microphone<M: Microphone>(daemon: &mut Daemon<M>, device: Option<&str>) {
+    match audio::input_device(device) {
         Ok((input, silenced)) => {
             daemon.note_input(&input);
             match silenced {
@@ -1581,70 +1800,81 @@ pub fn run(resolved: Resolved, options: RunOptions) -> Result<()> {
                         audio::SourceSilenced::Missing => "No microphone",
                         _ => "Microphone off",
                     };
-                    notifier.notify(Notice::warning(summary, why));
+                    daemon.notifier.notify(Notice::warning(summary, why));
                 }
                 None => log::debug!("microphone: {}", input.name),
             }
         }
         Err(e) => {
             log::warn!("{e:#}");
-            notifier.notify(Notice::warning("No microphone", format!("{e:#}")));
+            daemon
+                .notifier
+                .notify(Notice::warning("No microphone", format!("{e:#}")));
         }
     }
-    if let Some(desktop) = desktop {
-        let (delivery_tx, delivery_rx) = mpsc::channel::<Delivery>();
-        let notifier = notifier.clone();
-        std::thread::Builder::new()
-            .name("output".into())
-            .spawn(move || deliver_all(delivery_rx, desktop, notifier))
-            .context("cannot start output thread")?;
-        daemon.desktop = Some(delivery_tx);
-    }
-    // Replaces what a daemon that did not stop cleanly left in the bar.
-    daemon.show_status();
+}
 
-    log::info!("ready (control socket {})", options.socket.display());
-    let result = loop {
-        match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(Event::Shortcut(ShortcutMessage::Hotkey(event))) => {
-                dispatch_hotkey(&mut daemon, &bindings, event)
-            }
-            Ok(Event::Shortcut(ShortcutMessage::Lost(reason))) => {
-                let why = format!(
-                    "the connection to the X server ended ({reason}); shortcuts no longer \
-                     work, `diktat toggle` still does"
-                );
-                log::error!("{why}");
-                notifier.notify(Notice::error("Shortcuts stopped working", why));
-                daemon.shortcuts = format!("unavailable: X server connection lost ({reason})");
-            }
-            Ok(Event::Control((request, reply))) => daemon.control(request, reply),
-            Ok(Event::Signal(signal)) => {
-                if signal == signal_hook::consts::SIGUSR2 {
-                    let profile = daemon.default_profile;
-                    daemon.input(Input::Toggle { profile });
-                } else {
-                    log::info!("shutting down");
-                    break Ok(());
-                }
-            }
-            Ok(Event::Report(report)) => daemon.report(report),
-            Err(RecvTimeoutError::Timeout) => {
-                daemon.input(Input::Tick);
-                daemon.prune_history();
-            }
-            Err(RecvTimeoutError::Disconnected) => break Ok(()),
-        }
-        daemon.pump();
-    };
-    daemon.recorder.discard();
-    if let Some(mute) = &daemon.mute {
-        mute.restore(daemon.next_job, || {});
-        if !mute.settle(SHUTDOWN_RESTORE_WAIT) {
-            log::warn!("the sound output was not restored in time; the next start restores it");
-        }
+/// A configuration read again, with everything of it that can fail done.
+struct Reloaded {
+    resolved: Resolved,
+    models: Vec<ResolvedModel>,
+    worker: WorkerSettings,
+    /// Set when `audio.mute_output` was switched on.
+    mute: Option<OutputMute>,
+}
+
+fn prepare_reload(
+    reload: &Reload,
+    old: &Resolved,
+    options: &RunOptions,
+    notifier: &Notifier,
+) -> Result<Reloaded> {
+    let resolved = reload()?;
+    let models = resolve_models(&resolved)?;
+    let worker = worker_settings(&resolved, &models, options.save_audio.clone())?;
+    let mute = (resolved.config.audio.mute_output && !old.config.audio.mute_output)
+        .then(|| start_mute(&resolved, notifier))
+        .transpose()?;
+    Ok(Reloaded {
+        resolved,
+        models,
+        worker,
+        mute,
+    })
+}
+
+/// Put `next` to use in place of `old`; the shortcuts are registered by the
+/// caller.
+fn apply_reload(
+    daemon: &mut Daemon<Recorder>,
+    old: &Resolved,
+    next: &Reloaded,
+    notifier: &Notifier,
+) {
+    let (cfg, was) = (&next.resolved.config, &old.config);
+    announce(
+        &next.resolved,
+        &next.models,
+        daemon.desktop.is_none(),
+        notifier,
+    );
+    daemon.configure(&next.resolved, next.models.clone());
+    if cfg.status != was.status || next.resolved.status_file != old.status_file {
+        // The old one removes its file when dropped, so it goes first.
+        daemon.status_bar = StatusBar::silent(&cfg.status);
+        daemon.status_bar = StatusBar::new(&cfg.status, &next.resolved.status_file);
     }
-    result
+    if !cfg.audio.mute_output {
+        daemon.mute = None;
+    } else if let Some(mute) = &next.mute {
+        daemon.mute = Some(mute.clone());
+    }
+    if cfg.audio.input_device != was.audio.input_device {
+        daemon.recorder = Recorder::new(cfg.audio.input_device.clone());
+        daemon.microphone = None;
+        daemon.fallback_told = false;
+        check_microphone(daemon, cfg.audio.input_device.as_deref());
+    }
 }
 
 /// How long the daemon waits at shutdown for the sound output to be
@@ -1652,11 +1882,17 @@ pub fn run(resolved: Resolved, options: RunOptions) -> Result<()> {
 const SHUTDOWN_RESTORE_WAIT: Duration = Duration::from_secs(5);
 
 /// Register the shortcuts with the X server and forward their events to
-/// `tx`. Returns the state `diktat status` reports.
-fn register_shortcuts(shortcuts: Vec<Shortcut>, tx: &Sender<Event>, notifier: &Notifier) -> String {
+/// `tx`, marked with `registration`. Returns the state `diktat status`
+/// reports, and the grabs, which last until they are dropped.
+fn register_shortcuts(
+    shortcuts: Vec<Shortcut>,
+    registration: u64,
+    tx: &Sender<Event>,
+    notifier: &Notifier,
+) -> (String, Option<xgrab::Grabs>) {
     if shortcuts.is_empty() {
         log::warn!("no shortcuts configured; use `diktat toggle <profile>` to dictate");
-        return "none configured".to_string();
+        return ("none configured".to_string(), None);
     }
     if std::env::var_os("DISPLAY").is_none() {
         let why = "DISPLAY is not set, so shortcuts cannot be registered with the X server \
@@ -1665,32 +1901,35 @@ fn register_shortcuts(shortcuts: Vec<Shortcut>, tx: &Sender<Event>, notifier: &N
                    service.";
         log::error!("{why}");
         notifier.notify(Notice::error("Shortcuts unavailable", why));
-        return "unavailable: DISPLAY is not set".to_string();
+        return ("unavailable: DISPLAY is not set".to_string(), None);
     }
     let count = shortcuts.len();
     let (shortcut_tx, shortcut_rx) = mpsc::channel::<ShortcutMessage>();
     match xgrab::register(shortcuts, shortcut_tx) {
-        Ok(warnings) => {
+        Ok((grabs, warnings)) => {
             for w in &warnings {
                 log::warn!("{w}");
                 notifier.notify(Notice::error("Shortcut unavailable", w));
             }
-            forward(shortcut_rx, tx.clone(), Event::Shortcut);
+            forward(shortcut_rx, tx.clone(), move |message| {
+                Event::Shortcut(registration, message)
+            });
             log::debug!(
                 "registered {} of {count} shortcut(s) with the X server",
                 count - warnings.len()
             );
-            if warnings.is_empty() {
+            let state = if warnings.is_empty() {
                 "registered".to_string()
             } else {
                 format!("registered, {} with problems (see the log)", warnings.len())
-            }
+            };
+            (state, Some(grabs))
         }
         Err(e) => {
             let why = format!("cannot register shortcuts (`diktat toggle` still works): {e:#}");
             log::error!("{why}");
             notifier.notify(Notice::error("Shortcuts unavailable", why));
-            format!("unavailable: {e:#}")
+            (format!("unavailable: {e:#}"), None)
         }
     }
 }
@@ -1914,6 +2153,33 @@ profiles:
             profile: "alpha".to_string(),
             result,
         }
+    }
+
+    #[test]
+    fn a_reload_waits_for_the_recording_and_keeps_what_happened() {
+        let mut t = rig(CONFIG);
+        ask(&mut t.daemon, start("alpha"));
+        t.daemon.reload_wanted = true;
+        assert!(!t.daemon.take_reload(), "a recording goes on");
+        ask(&mut t.daemon, Request::Stop);
+        assert!(t.daemon.take_reload());
+        assert!(!t.daemon.take_reload(), "once per signal");
+        let job = next_job(&t);
+        t.daemon.report(report(job.id, delivered_ok()));
+
+        let yaml = CONFIG.replace("  alpha:", "  gamma:\n    custom_words: [diktat]");
+        let next = rig(&yaml).resolved;
+        let models = resolve_models(&next).unwrap();
+        t.daemon.configure(&next, models);
+        let status = t.daemon.status();
+        assert_eq!(status.completed, 1);
+        assert_eq!(status.last_transcript, "kept");
+        assert!(!ask(&mut t.daemon, start("alpha")).ok);
+        assert!(ask(&mut t.daemon, start("gamma")).ok);
+        ask(&mut t.daemon, Request::Stop);
+        let after = next_job(&t);
+        assert!(after.id > job.id);
+        assert_eq!(after.profile.custom_words, ["diktat"]);
     }
 
     #[test]
@@ -2654,6 +2920,45 @@ profiles:
         fn unload_idle(&mut self, _ttl: Duration) {
             self.unloads += 1;
         }
+
+        /// Noted among the loads, to see when it happened.
+        fn reconfigure(&mut self, options: EngineOptions, _models: &[PathBuf]) {
+            self.loaded.push(options.vad_model);
+        }
+    }
+
+    #[test]
+    fn a_reload_reaches_the_worker_after_what_was_asked_before_it() {
+        let mut t = worker(FakeEngine::default());
+        let path = t.model.path().to_path_buf();
+        let resolved = rig(CONFIG).resolved;
+        let settings = WorkerSettings {
+            engine: EngineOptions {
+                backend: resolved.config.models.backend,
+                threads: 0,
+                max_loaded: 1,
+                vad_model: "reloaded".into(),
+                vad: resolved.config.vad.clone(),
+                chunking: resolved.config.models.chunking.clone(),
+            },
+            pipeline: PipelineSettings {
+                vad_enabled: false,
+                text: TextConfig::default(),
+                save_audio: None,
+            },
+            models: Vec::new(),
+            downloads: HashMap::new(),
+            auto_download: false,
+            unload_after: Duration::ZERO,
+        };
+        t.worker.receive(WorkerMessage::Preload(path.clone()));
+        t.worker
+            .receive(WorkerMessage::Reconfigure(Box::new(settings)));
+        assert!(t.worker.pipeline.settings.vad_enabled);
+        while !matches!(t.worker.work(), Work::Idle) {}
+        assert_eq!(t.worker.pipeline.engine.loaded, [path, "reloaded".into()]);
+        assert!(!t.worker.pipeline.settings.vad_enabled);
+        assert_eq!(t.worker.unload_after, Duration::ZERO);
     }
 
     struct NoLlm;

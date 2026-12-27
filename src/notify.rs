@@ -15,6 +15,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
@@ -194,21 +195,24 @@ const QUEUE: usize = 16;
 #[derive(Debug, Clone, Default)]
 pub struct Notifier {
     tx: Option<SyncSender<Notice>>,
+    /// What the thread that shows the notices goes by.
+    config: Arc<Mutex<NotificationsConfig>>,
 }
 
 impl Notifier {
     /// Show notices on the session bus as `config` says, from a thread of
-    /// their own. With notifications off, nothing is started.
+    /// their own. With notifications off, it only waits for
+    /// [`Notifier::configure`] to switch them on.
     pub fn start(config: &NotificationsConfig) -> Result<Notifier> {
-        if !config.enabled {
-            return Ok(Notifier::default());
-        }
         let (notifier, notices) = Notifier::channel();
+        notifier.configure(config);
+        let shared = notifier.config.clone();
         let mut notifications = Notifications::new(config, SessionBus::default());
         std::thread::Builder::new()
             .name("notifications".into())
             .spawn(move || {
                 for notice in notices {
+                    notifications.config = shared.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     notifications.notify(&notice);
                 }
             })
@@ -219,7 +223,16 @@ impl Notifier {
     /// A notifier whose notices arrive on the receiver.
     pub fn channel() -> (Notifier, Receiver<Notice>) {
         let (tx, rx) = mpsc::sync_channel(QUEUE);
-        (Notifier { tx: Some(tx) }, rx)
+        let notifier = Notifier {
+            tx: Some(tx),
+            ..Notifier::default()
+        };
+        (notifier, rx)
+    }
+
+    /// Show the notices from now on as `config` says.
+    pub fn configure(&self, config: &NotificationsConfig) {
+        *self.config.lock().unwrap_or_else(|e| e.into_inner()) = config.clone();
     }
 
     pub fn notify(&self, notice: Notice) {
@@ -554,9 +567,11 @@ mod tests {
         n.notify(&Notice::error("Cannot record", "muted"));
         n.notify(&Notice::warning("Post-processing failed", "timeout"));
         assert!(service.shown.borrow().is_empty());
-        // And nothing is started for them.
+        // A reload can switch them on for a notifier that started disabled.
         let notifier = Notifier::start(&config("{enabled: false}")).unwrap();
-        assert!(notifier.tx.is_none());
+        assert!(!notifier.config.lock().unwrap().enabled);
+        notifier.clone().configure(&config("{enabled: true}"));
+        assert!(notifier.config.lock().unwrap().enabled);
     }
 
     #[test]
