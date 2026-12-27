@@ -6,8 +6,9 @@
 #
 # What is real: the binary, the model download from Hugging Face with its
 # checksum, the ALSA capture and playback path (cpal), resampling, Silero VAD,
-# the speech engine, the control socket, SIGUSR2, a reload on SIGUSR1, the external-script output,
-# the text filter that rewrites one profile's text before that output,
+# the speech engine, the control socket, SIGUSR2, a reload on SIGUSR1, the
+# external-script output, the text filter that rewrites one profile's text
+# before that output,
 # the status file and signal for status bars, the transcript history listed
 # and delivered again after a restart of the daemon (`diktat history`,
 # `diktat last`, `diktat last 2`), the warnings for a

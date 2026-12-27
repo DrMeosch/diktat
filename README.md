@@ -643,9 +643,9 @@ the speech-to-text tests run when `DIKTAT_TEST_MODEL` points to a model file.
 a sound card: it downloads two small models, plays the test recording into a
 PulseAudio null sink that serves as the microphone, drives the daemon through
 the control socket and `SIGUSR2`, reloads it with `SIGUSR1`, and checks the
-text an external script receives, the warnings for a muted or silent microphone, that the speaker is
-muted with `pactl` while recording, and that a daemon without a notification
-service says so once and goes on. It needs
+text an external script receives, the warnings for a muted or silent
+microphone, that the speaker is muted with `pactl` while recording, and that a
+daemon without a notification service says so once and goes on. It needs
 `pulseaudio`, `pactl`, `paplay`, `python3`, the ALSA PulseAudio plugin and
 network access; everything it writes stays in a temporary directory.
 
