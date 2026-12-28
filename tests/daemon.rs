@@ -441,8 +441,9 @@ fn second_instance_is_refused() {
         "run",
     ]));
     assert!(!o.status.success());
+    // The message names the process, so that it can be ended.
     assert!(
-        text(&o.stderr).contains("already running"),
+        text(&o.stderr).contains(&format!("already running: process {}", d.child.id())),
         "{}",
         text(&o.stderr)
     );
@@ -508,6 +509,77 @@ fn stale_socket_of_a_crashed_daemon_is_replaced() {
         );
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+#[test]
+fn a_daemon_that_hangs_ends_on_sigterm_and_the_next_one_starts() {
+    use std::os::unix::process::ExitStatusExt;
+    let dir = tempfile::tempdir().unwrap();
+    // A default microphone that never opens, as with a sound server that does
+    // not answer: ALSA waits for a writer of the pipe it should record from.
+    let pipe = dir.path().join("pipe");
+    let made = Command::new("mkfifo").arg(&pipe).status().unwrap();
+    assert!(made.success());
+    let alsa_config = dir.path().join("asound.conf");
+    std::fs::write(
+        &alsa_config,
+        format!(
+            "pcm.default {{ type file slave.pcm {{ type null }} file /dev/null infile \"{}\" }}\n",
+            pipe.display()
+        ),
+    )
+    .unwrap();
+    let config = dir.path().join("config.yml");
+    std::fs::write(
+        &config,
+        format!(
+            "models: {{dir: {dir}, auto_download: false}}\nstatus: {{enabled: false}}\nprofiles:\n  a: {{model: {dir}/a.gguf}}\n",
+            dir = dir.path().display()
+        ),
+    )
+    .unwrap();
+    let socket = dir.path().join("diktat.sock");
+    let run = |alsa: Option<&Path>| {
+        let mut command = bin();
+        if let Some(alsa) = alsa {
+            command.env("ALSA_CONFIG_PATH", alsa);
+        }
+        let child = command
+            .args(["-c", config.to_str().unwrap()])
+            .args(["--socket", socket.to_str().unwrap()])
+            .args(["run", "--dry-run"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("start daemon");
+        Running(child)
+    };
+    let mut hung = run(Some(&alsa_config));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !ctl(&socket, &["status"]).status.success() {
+        assert!(Instant::now() < deadline, "the first daemon did not start");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let pid = hung.0.id().to_string();
+    let signal = |signal: &str| {
+        let sent = Command::new("kill").args([signal, &pid]).status().unwrap();
+        assert!(sent.success());
+    };
+    signal("-USR2"); // starts a recording
+    std::thread::sleep(Duration::from_millis(300));
+    let answered = ctl(&socket, &["status"]);
+    assert!(!answered.status.success(), "the daemon does not hang");
+
+    signal("-TERM");
+    // Started at once, it waits for the first one to end.
+    let _next = run(None);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !ctl(&socket, &["status"]).status.success() {
+        assert!(Instant::now() < deadline, "the next daemon did not start");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let ended = hung.0.try_wait().unwrap().expect("the first one is gone");
+    assert_eq!(ended.signal(), Some(15), "{ended:?}");
 }
 
 fn stop_and_read_log(mut d: Daemon) -> String {

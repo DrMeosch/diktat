@@ -526,6 +526,28 @@ fn a_reload_replaces_the_shortcuts() {
 }
 
 #[test]
+fn the_daemon_ends_with_its_x_server() {
+    let Some(x) = xvfb() else { return };
+    let models = tempfile::tempdir().unwrap();
+    let mut d = Daemon::start(&x.display, &config(models.path()));
+    drop(x);
+    // Left behind without shortcuts, it would keep the daemon of the next
+    // session from starting.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let ended = loop {
+        if let Some(status) = d.child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "still running:\n{}", d.log());
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    // A failure, so that systemd starts the service again.
+    assert_eq!(ended.code(), Some(1));
+    d.logged("error: the connection to the X server ended", 1);
+    assert!(!d.socket.exists());
+}
+
+#[test]
 fn a_shortcut_another_program_registered_is_reported() {
     let Some(x) = xvfb() else { return };
     let (conn, screen) = x11rb::connect(Some(&x.display)).expect("connect to Xvfb");

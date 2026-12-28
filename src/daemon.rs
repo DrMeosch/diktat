@@ -8,7 +8,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 
 use crate::audio::{self, Cue, Microphone, Recorder, MODEL_RATE};
 use crate::catalog::{self, DownloadSource, ModelRef, ResolvedModel};
@@ -1490,8 +1490,34 @@ impl Drop for SocketFile<'_> {
     }
 }
 
-/// Run the daemon until SIGINT/SIGTERM.
+/// How long the daemon may take to stop before [`limit_shutdown`] ends it;
+/// more than [`SHUTDOWN_RESTORE_WAIT`].
+pub const SHUTDOWN_WAIT: Duration = Duration::from_secs(8);
+
+/// End the process as `signal` does by default when it is still there after
+/// [`SHUTDOWN_WAIT`]. The main loop or the shutdown may hang, e.g. in a sound
+/// server that does not answer, and would keep the control socket for good.
+fn limit_shutdown(signal: i32) {
+    let timer = std::thread::Builder::new()
+        .name("shutdown".into())
+        .spawn(move || {
+            std::thread::sleep(SHUTDOWN_WAIT);
+            // On a thread of its own: writing the log may be what hangs.
+            std::thread::spawn(|| log::error!("the shutdown hangs; diktat ends without it"));
+            std::thread::sleep(Duration::from_millis(100));
+            let _ = signal_hook::low_level::emulate_default_handler(signal);
+        });
+    if let Err(e) = timer {
+        log::warn!("cannot limit how long the shutdown takes: {e}");
+    }
+}
+
+/// Run the daemon until SIGINT/SIGTERM or the end of the X server its
+/// shortcuts are registered with.
 pub fn run(mut resolved: Resolved, options: RunOptions, reload: Reload) -> Result<()> {
+    // May wait for a daemon that is shutting down. Before the signal
+    // handlers, so that Ctrl+C ends the wait at once.
+    control::make_way(&options.socket)?;
     // Before the socket exists: from then on scripts and systemd see a running
     // daemon, and a signal must not kill it while the speech engine starts
     // (finding the GPUs can take seconds). Early signals wait for the main loop.
@@ -1510,6 +1536,11 @@ pub fn run(mut resolved: Resolved, options: RunOptions, reload: Reload) -> Resul
             .name("signals".into())
             .spawn(move || {
                 for signal in signals.forever() {
+                    if [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM].contains(&signal)
+                    {
+                        limit_shutdown(signal);
+                        log::info!("shutting down");
+                    }
                     if tx.send(Event::Signal(signal)).is_err() {
                         break;
                     }
@@ -1631,13 +1662,11 @@ pub fn run(mut resolved: Resolved, options: RunOptions, reload: Reload) -> Resul
                 dispatch_hotkey(&mut daemon, &bindings, event)
             }
             Ok(Event::Shortcut(_, ShortcutMessage::Lost(reason))) => {
-                let why = format!(
-                    "the connection to the X server ended ({reason}); shortcuts no longer \
-                     work, `diktat toggle` still does"
-                );
-                log::error!("{why}");
-                notifier.notify(Notice::error("Shortcuts stopped working", why));
-                daemon.shortcuts = format!("unavailable: X server connection lost ({reason})");
+                // Like every program of an X session, diktat ends with it: a
+                // daemon left behind without shortcuts would keep the next
+                // session's from starting. An error, so that systemd starts
+                // the service again.
+                break Err(anyhow!("the connection to the X server ended ({reason})"));
             }
             Ok(Event::Control((request, reply))) => daemon.control(request, reply),
             Ok(Event::Signal(signal)) => {
@@ -1650,7 +1679,6 @@ pub fn run(mut resolved: Resolved, options: RunOptions, reload: Reload) -> Resul
                         log::info!("the configuration is reloaded after this recording");
                     }
                 } else {
-                    log::info!("shutting down");
                     break Ok(());
                 }
             }
@@ -1912,6 +1940,11 @@ fn register_shortcuts(
                 notifier.notify(Notice::error("Shortcut unavailable", w));
             }
             forward(shortcut_rx, tx.clone(), move |message| {
+                if matches!(message, ShortcutMessage::Lost(_)) {
+                    // The daemon ends, see the main loop; from here, because
+                    // that may hang. SIGABRT counts as a failure for systemd.
+                    limit_shutdown(signal_hook::consts::SIGABRT);
+                }
                 Event::Shortcut(registration, message)
             });
             log::debug!(
