@@ -7,11 +7,12 @@ use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::mpsc::{self, Sender};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::daemon::SHUTDOWN_WAIT;
 use crate::history::Transcript;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -160,28 +161,79 @@ const MAX_REQUEST_BYTES: u64 = 64 * 1024;
 /// a history of long dictations a few MB.
 const MAX_RESPONSE_BYTES: u64 = 16 << 20;
 
-/// Bind the socket. Fails when another daemon is already listening on it, or
-/// when the path holds something that is not a socket. The socket is only
-/// accessible to the user (mode 0600), and a missing directory for it is
+/// How long a start waits for a process that holds the socket to answer or to
+/// end: longer than a daemon takes to shut down.
+const HOLDER_WAIT: Duration = SHUTDOWN_WAIT.saturating_add(Duration::from_secs(2));
+
+/// Make `path` free for a new daemon. Fails when another daemon works there,
+/// or when the path holds something that is not a socket. A socket whose
+/// daemon is gone is removed; one that is shutting down is waited for.
+pub fn make_way(path: &Path) -> Result<()> {
+    make_way_within(path, HOLDER_WAIT)
+}
+
+fn make_way_within(path: &Path, wait: Duration) -> Result<()> {
+    let Ok(existing) = std::fs::metadata(path) else {
+        return Ok(());
+    };
+    // Only a socket may be replaced: a mistyped path must not delete a file.
+    if !existing.file_type().is_socket() {
+        bail!(
+            "{} exists and is not a socket; choose another control socket path",
+            path.display()
+        );
+    }
+    let started = Instant::now();
+    let mut told = false;
+    while let Ok(stream) = UnixStream::connect(path) {
+        // A connection alone proves nothing: the kernel accepts it for a
+        // process that hangs or is suspended too. Each one stays in that
+        // process's queue, so there are few.
+        let left = wait.saturating_sub(started.elapsed());
+        let patience = if told { left } else { left.min(PROBE_WAIT) };
+        let answer = exchange(&stream, &Request::Status, patience.max(RETRY_AFTER));
+        let pid = peer_pid(&stream).map_or("PID".to_string(), |pid| pid.to_string());
+        if answer.is_ok_and(|response| response.status.is_some()) {
+            bail!(
+                "another diktat daemon is already running: process {pid} (socket {}). Stop it \
+                 with `kill {pid}`, or with `systemctl --user stop diktat` if it is the service",
+                path.display()
+            );
+        }
+        let left = wait.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            bail!(
+                "process {pid} holds the control socket {} but does not answer: a diktat daemon \
+                 that hangs, or that Ctrl+Z suspended. End it with `kill -9 {pid}`, then start \
+                 diktat again",
+                path.display()
+            );
+        }
+        if !told && started.elapsed() >= PROBE_WAIT {
+            told = true;
+            log::info!(
+                "process {pid} holds the control socket but does not answer; waiting up to \
+                 {} s for it to end",
+                left.as_secs().max(1)
+            );
+        }
+        std::thread::sleep(RETRY_AFTER);
+    }
+    // Stale socket from a daemon that is gone.
+    std::fs::remove_file(path).ok();
+    Ok(())
+}
+
+/// How long the first question to a process that holds the socket may take
+/// before the log says that diktat waits for it.
+const PROBE_WAIT: Duration = Duration::from_secs(1);
+const RETRY_AFTER: Duration = Duration::from_millis(100);
+
+/// Bind the socket, once [`make_way`] says the path is free. The socket is
+/// only accessible to the user (mode 0600), and a missing directory for it is
 /// created private (mode 0700).
 pub fn bind(path: &Path) -> Result<UnixListener> {
-    if let Ok(existing) = std::fs::metadata(path) {
-        // Only a socket may be replaced: a mistyped path must not delete a file.
-        if !existing.file_type().is_socket() {
-            bail!(
-                "{} exists and is not a socket; choose another control socket path",
-                path.display()
-            );
-        }
-        if UnixStream::connect(path).is_ok() {
-            bail!(
-                "another diktat daemon is already running (socket {})",
-                path.display()
-            );
-        }
-        // Stale socket from a crashed instance.
-        std::fs::remove_file(path).ok();
-    }
+    make_way(path)?;
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::DirBuilder::new()
             .recursive(true)
@@ -206,6 +258,13 @@ fn peer_uid(stream: &UnixStream) -> Option<u32> {
     rustix::net::sockopt::socket_peercred(stream)
         .ok()
         .map(|cred| cred.uid.as_raw())
+}
+
+/// The process at the other end; for a client, the one that listens.
+fn peer_pid(stream: &UnixStream) -> Option<i32> {
+    rustix::net::sockopt::socket_peercred(stream)
+        .ok()
+        .map(|cred| cred.pid.as_raw_nonzero().get())
 }
 
 /// Accept connections forever, forwarding each request to `tx`.
@@ -256,19 +315,25 @@ fn handle_client(stream: &UnixStream, tx: &Sender<ControlMessage>) -> Result<Res
 
 /// Client side: send one request to the daemon and wait for the answer.
 pub fn send(path: &Path, request: &Request) -> Result<Response> {
-    let mut stream = UnixStream::connect(path).map_err(|e| {
+    let stream = UnixStream::connect(path).map_err(|e| {
         anyhow!(
             "cannot reach the diktat daemon at {} ({e}); is `diktat run` or the systemd service running?",
             path.display()
         )
     })?;
     // Longer than the daemon waits, so its own answer about a timeout arrives.
-    stream.set_read_timeout(Some(request.answer_within() + Duration::from_secs(5)))?;
+    let wait = request.answer_within() + Duration::from_secs(5);
+    exchange(&stream, request, wait)
+}
+
+/// Send `request` and read the answer, which may take `wait`.
+fn exchange(mut stream: &UnixStream, request: &Request, wait: Duration) -> Result<Response> {
+    stream.set_read_timeout(Some(wait))?;
     let mut line = serde_json::to_string(request)?;
     line.push('\n');
     stream.write_all(line.as_bytes())?;
     let mut answer = String::new();
-    BufReader::new((&stream).take(MAX_RESPONSE_BYTES)).read_line(&mut answer)?;
+    BufReader::new(stream.take(MAX_RESPONSE_BYTES)).read_line(&mut answer)?;
     if answer.trim().is_empty() {
         bail!("the daemon closed the connection without answering");
     }
@@ -582,7 +647,34 @@ mod tests {
 
         // A second daemon must refuse to start on the same socket.
         let err = bind(&path).unwrap_err();
-        assert!(err.to_string().contains("already running"), "{err}");
+        let expected = format!("already running: process {}", std::process::id());
+        assert!(err.to_string().contains(&expected), "{err}");
+    }
+
+    #[test]
+    fn a_holder_that_does_not_answer_is_named_with_the_way_to_end_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("diktat.sock");
+        // What a suspended daemon looks like: the kernel accepts, nobody reads.
+        let _holder = UnixListener::bind(&path).unwrap();
+        let err = make_way_within(&path, Duration::from_millis(300)).unwrap_err();
+        let command = format!("kill -9 {}", std::process::id());
+        assert!(err.to_string().contains(&command), "{err}");
+        assert!(!err.to_string().contains("already running"), "{err}");
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn a_daemon_that_is_shutting_down_is_waited_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("diktat.sock");
+        let old = UnixListener::bind(&path).unwrap();
+        let ends = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1500));
+            drop(old); // killed: the file stays
+        });
+        bind(&path).unwrap();
+        assert!(ends.is_finished());
     }
 
     #[test]

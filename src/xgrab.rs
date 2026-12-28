@@ -192,7 +192,7 @@ pub fn grabs_for(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ShortcutMessage {
     Hotkey(HotkeyEvent),
-    /// The connection to the X server ended; shortcuts no longer work.
+    /// The connection to the X server ended, and with it the shortcuts.
     Lost(String),
 }
 

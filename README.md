@@ -147,8 +147,11 @@ start for you. With a bare window manager started by `startx`, put this in
 
 ```sh
 systemctl --user import-environment DISPLAY XAUTHORITY DBUS_SESSION_BUS_ADDRESS
-systemctl --user start diktat
+systemctl --user restart diktat
 ```
+
+(`restart`, because a service left from the last session does not know the new
+X server.)
 
 `DBUS_SESSION_BUS_ADDRESS` is the session bus your notification daemon (such
 as dunst) listens on; with it the service's
@@ -162,8 +165,17 @@ hardening options; `NoNewPrivileges` keeps an `external_script` or a
 [text filter](#text-filter) from using `sudo`, so remove it from the unit if
 your script needs that.
 
-For a debug session, stop the service first (`systemctl --user stop diktat`);
-only one daemon runs at a time.
+### Stopping and starting again
+
+Only one daemon runs at a time: for a debug session, stop the service first
+(`systemctl --user stop diktat`). Ctrl+C or `kill` stops a daemon started with
+`diktat run`; one that hangs, e.g. because the sound server does not answer,
+ends within 8 seconds too. diktat also ends with the X server it was started
+under, with or without shortcuts, so `diktat run &` in `~/.xinitrc` starts a new
+one in every session. Started where no X server can be reached, it runs until it
+is stopped. After any kind of end, a crash or `kill -9` included, `diktat run`
+starts again; while a daemon still holds the control socket, the message names
+its process and how to stop it.
 
 ## Using it
 
@@ -256,7 +268,8 @@ as a polybar script module with an `interval`, reads the file and needs no
 signal (`status.signal: null`). The icons, the file, the signal and the
 process are set in the `status` section of the configuration, and
 `diktat check` shows them. A normal stop removes the file; after a crash
-(`SIGKILL`, a native crash) the last icon stays until diktat starts again.
+(`SIGKILL`, a native crash, a hang) the last icon stays until diktat starts
+again.
 
 ### Desktop notifications
 
@@ -550,6 +563,7 @@ user running the daemon can use its socket.
 | Symptom | Check |
 | --- | --- |
 | Shortcut does nothing | `diktat status` says whether the shortcuts are registered; `diktat run --debug` logs `shortcut down`. If another program registered the shortcut first, pick another one. |
+| "another diktat daemon is already running" or "... holds the control socket" | The message names the process: stop it with `kill PID`, or `systemctl --user stop diktat` if it is the service (which starts again after `kill -9`). One that does not answer hangs or was suspended with Ctrl+Z; `kill -9 PID` ends it. |
 | "DISPLAY is not set" under systemd | `systemctl --user import-environment DISPLAY XAUTHORITY`, then restart the service |
 | No desktop notifications | `diktat check` says whether a notification service answers. A bare window manager needs one, such as dunst. Under systemd started from `~/.xinitrc`, `systemctl --user import-environment DBUS_SESSION_BUS_ADDRESS`, then restart the service. `notifications.enabled: false` turns them off. |
 | Nothing is typed | `xdotool` installed? Try `--dry-run` to see whether text was recognized |
