@@ -170,9 +170,10 @@ your script needs that.
 Only one daemon runs at a time: for a debug session, stop the service first
 (`systemctl --user stop diktat`). Ctrl+C or `kill` stops a daemon started with
 `diktat run`; one that hangs, e.g. because the sound server does not answer,
-ends within 8 seconds too. diktat also ends with the X server its shortcuts are
-registered with, so `diktat run &` in `~/.xinitrc` starts a new one in every
-session. After any kind of end, a crash or `kill -9` included, `diktat run`
+ends within 8 seconds too. diktat also ends with the X server it was started
+under, with or without shortcuts, so `diktat run &` in `~/.xinitrc` starts a new
+one in every session. Started where no X server can be reached, it runs until it
+is stopped. After any kind of end, a crash or `kill -9` included, `diktat run`
 starts again; while a daemon still holds the control socket, the message names
 its process and how to stop it.
 

@@ -525,14 +525,10 @@ fn a_reload_replaces_the_shortcuts() {
     reload_after_recording(3);
 }
 
-#[test]
-fn the_daemon_ends_with_its_x_server() {
-    let Some(x) = xvfb() else { return };
-    let models = tempfile::tempdir().unwrap();
-    let mut d = Daemon::start(&x.display, &config(models.path()));
+fn ends_with_its_x_server(x: Xvfb, mut d: Daemon) {
     drop(x);
-    // Left behind without shortcuts, it would keep the daemon of the next
-    // session from starting.
+    // Left behind, it would keep the daemon of the next session from
+    // starting.
     let deadline = Instant::now() + Duration::from_secs(10);
     let ended = loop {
         if let Some(status) = d.child.try_wait().unwrap() {
@@ -545,6 +541,64 @@ fn the_daemon_ends_with_its_x_server() {
     assert_eq!(ended.code(), Some(1));
     d.logged("error: the connection to the X server ended", 1);
     assert!(!d.socket.exists());
+}
+
+#[test]
+fn the_daemon_ends_with_its_x_server() {
+    let Some(x) = xvfb() else { return };
+    let models = tempfile::tempdir().unwrap();
+    let d = Daemon::start(&x.display, &config(models.path()));
+    ends_with_its_x_server(x, d);
+}
+
+#[test]
+fn a_daemon_without_shortcuts_ends_with_its_x_server() {
+    let Some(x) = xvfb() else { return };
+    let models = tempfile::tempdir().unwrap();
+    let config = format!(
+        "status: {{enabled: false}}\nmodels: {{dir: {dir}, auto_download: false}}\n\
+         profiles:\n  notes: {{model: {dir}/notes.gguf}}\n",
+        dir = models.path().display()
+    );
+    let d = Daemon::start_with(&x.display, &config, "none configured");
+    ends_with_its_x_server(x, d);
+}
+
+#[test]
+fn a_daemon_that_could_not_register_ends_with_its_x_server() {
+    use x11rb::protocol::xproto::{ButtonIndex, EventMask, Grab, GrabMode, ModMask};
+    let Some(x) = xvfb() else { return };
+    let (conn, screen) = x11rb::connect(Some(&x.display)).expect("connect to Xvfb");
+    let root = conn.setup().roots[screen].root;
+    // Another program owns every key and button.
+    conn.grab_key(
+        false,
+        root,
+        ModMask::ANY,
+        Grab::ANY,
+        GrabMode::ASYNC,
+        GrabMode::ASYNC,
+    )
+    .unwrap()
+    .check()
+    .unwrap();
+    conn.grab_button(
+        false,
+        root,
+        EventMask::BUTTON_PRESS,
+        GrabMode::ASYNC,
+        GrabMode::ASYNC,
+        x11rb::NONE,
+        x11rb::NONE,
+        ButtonIndex::ANY,
+        ModMask::ANY,
+    )
+    .unwrap()
+    .check()
+    .unwrap();
+    let models = tempfile::tempdir().unwrap();
+    let d = Daemon::start_with(&x.display, &config(models.path()), "unavailable");
+    ends_with_its_x_server(x, d);
 }
 
 #[test]

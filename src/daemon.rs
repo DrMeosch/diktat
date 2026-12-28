@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
+use x11rb::connection::Connection;
 
 use crate::audio::{self, Cue, Microphone, Recorder, MODEL_RATE};
 use crate::catalog::{self, DownloadSource, ModelRef, ResolvedModel};
@@ -718,6 +719,8 @@ fn deliver(
 enum Event {
     /// From the shortcut registration of this number.
     Shortcut(u64, ShortcutMessage),
+    /// The X server the daemon was started under is gone.
+    XServerLost(String),
     Control(ControlMessage),
     Signal(i32),
     Report(JobReport),
@@ -1512,8 +1515,8 @@ fn limit_shutdown(signal: i32) {
     }
 }
 
-/// Run the daemon until SIGINT/SIGTERM or the end of the X server its
-/// shortcuts are registered with.
+/// Run the daemon until SIGINT/SIGTERM or the end of the X server it was
+/// started under.
 pub fn run(mut resolved: Resolved, options: RunOptions, reload: Reload) -> Result<()> {
     // May wait for a daemon that is shutting down. Before the signal
     // handlers, so that Ctrl+C ends the wait at once.
@@ -1623,6 +1626,7 @@ pub fn run(mut resolved: Resolved, options: RunOptions, reload: Reload) -> Resul
         .context("cannot start control thread")?;
     forward(control_rx, tx.clone(), Event::Control);
 
+    watch_x_server(tx.clone())?;
     let (mut bindings, shortcuts) = shortcut_bindings(&resolved);
     let mut registration = 0;
     let (shortcut_state, mut grabs) = register_shortcuts(shortcuts, registration, &tx, &notifier);
@@ -1661,11 +1665,10 @@ pub fn run(mut resolved: Resolved, options: RunOptions, reload: Reload) -> Resul
             Ok(Event::Shortcut(_, ShortcutMessage::Hotkey(event))) => {
                 dispatch_hotkey(&mut daemon, &bindings, event)
             }
-            Ok(Event::Shortcut(_, ShortcutMessage::Lost(reason))) => {
+            Ok(Event::XServerLost(reason) | Event::Shortcut(_, ShortcutMessage::Lost(reason))) => {
                 // Like every program of an X session, diktat ends with it: a
-                // daemon left behind without shortcuts would keep the next
-                // session's from starting. An error, so that systemd starts
-                // the service again.
+                // daemon left behind would keep the next session's from
+                // starting. An error, so that systemd starts the service again.
                 break Err(anyhow!("the connection to the X server ended ({reason})"));
             }
             Ok(Event::Control((request, reply))) => daemon.control(request, reply),
@@ -1908,6 +1911,25 @@ fn apply_reload(
 /// How long the daemon waits at shutdown for the sound output to be
 /// restored.
 const SHUTDOWN_RESTORE_WAIT: Duration = Duration::from_secs(5);
+
+/// Report the end of the X server of `$DISPLAY`, if one can be reached now,
+/// over a connection that needs no shortcut to be registered.
+fn watch_x_server(tx: Sender<Event>) -> Result<()> {
+    let Ok((conn, _)) = x11rb::connect(None) else {
+        return Ok(());
+    };
+    std::thread::Builder::new()
+        .name("x11-server".into())
+        .spawn(move || loop {
+            if let Err(e) = conn.wait_for_event() {
+                limit_shutdown(signal_hook::consts::SIGABRT);
+                let _ = tx.send(Event::XServerLost(e.to_string()));
+                break;
+            }
+        })
+        .context("cannot start X11 thread")?;
+    Ok(())
+}
 
 /// Register the shortcuts with the X server and forward their events to
 /// `tx`, marked with `registration`. Returns the state `diktat status`
